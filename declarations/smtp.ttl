@@ -1,0 +1,125 @@
+########################################################################
+# smtp -- declaration for the config-only `smtp` connector kind.
+#
+# No connector crate exists for this kind, so it ships with
+# contreforts-config itself (contreforts/contreforts-deepthought-bot P2-16).
+# Class and field names match what `ConfigGraph::set_smtp_connector` writes
+# (src/config_graph.rs, `SmtpConnectorConfig`): `SmtpConnector`, and the
+# field keys label, smtpHost, smtpPort, fromAddress, smtpTls,
+# smtpUsername, smtpPassword.
+########################################################################
+
+@prefix rdfs:        <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd:         <http://www.w3.org/2001/XMLSchema#> .
+@prefix sh:          <http://www.w3.org/ns/shacl#> .
+@prefix contreforts: <https://contreforts.ds-labs.org/ontologies/declaration#> .
+@prefix smtp:        <https://contreforts.ds-labs.org/ontologies/smtp#> .
+
+smtp:ServerGroup a sh:PropertyGroup ;
+    rdfs:label "Server" ;
+    sh:order 1 .
+
+smtp:AuthenticationGroup a sh:PropertyGroup ;
+    rdfs:label "Authentication" ;
+    sh:order 2 .
+
+smtp:SmtpConnectorShape a sh:NodeShape ;
+    sh:targetClass smtp:SmtpConnector ;
+    contreforts:category "agent" ;
+    rdfs:label "SMTP" ;
+    sh:description "Outgoing mail through an SMTP server." ;
+
+    sh:property [
+        sh:path smtp:label ;
+        sh:name "Label" ;
+        sh:description "Short identifier for this instance (e.g. \"main\", \"noreply\"). Allows several SMTP connectors per company." ;
+        sh:datatype xsd:string ;
+        sh:nodeKind sh:Literal ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:minLength 1 ;
+        sh:order 1 ;
+        sh:group smtp:ServerGroup ;
+    ] ;
+
+    sh:property [
+        sh:path smtp:smtpHost ;
+        sh:name "Host" ;
+        sh:description "SMTP server hostname or IP address." ;
+        sh:datatype xsd:string ;
+        sh:nodeKind sh:Literal ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:minLength 1 ;
+        sh:order 2 ;
+        sh:group smtp:ServerGroup ;
+        contreforts:configField "host" ;
+    ] ;
+
+    sh:property [
+        sh:path smtp:smtpPort ;
+        sh:name "Port" ;
+        sh:description "SMTP port: typically 587 (STARTTLS), 465 (TLS) or 25." ;
+        sh:datatype xsd:integer ;
+        sh:nodeKind sh:Literal ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:minInclusive 1 ;
+        sh:maxInclusive 65535 ;
+        sh:order 3 ;
+        sh:group smtp:ServerGroup ;
+        contreforts:configField "port" ;
+    ] ;
+
+    sh:property [
+        sh:path smtp:smtpTls ;
+        sh:name "TLS" ;
+        sh:description "none: plain connection; starttls: upgrade before authenticating; tls: TLS from the first byte." ;
+        sh:datatype xsd:string ;
+        sh:nodeKind sh:Literal ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:in ( "none" "starttls" "tls" ) ;
+        sh:order 4 ;
+        sh:group smtp:ServerGroup ;
+        contreforts:configField "tls" ;
+    ] ;
+
+    sh:property [
+        sh:path smtp:fromAddress ;
+        sh:name "From address" ;
+        sh:description "Envelope and header From address (e.g. agent@example.com)." ;
+        sh:datatype xsd:string ;
+        sh:nodeKind sh:Literal ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:pattern "^[^@\\s]+@[^@\\s]+$" ;
+        sh:order 5 ;
+        sh:group smtp:ServerGroup ;
+        contreforts:configField "from_address" ;
+    ] ;
+
+    sh:property [
+        sh:path smtp:smtpUsername ;
+        sh:name "Username" ;
+        sh:description "SMTP login. Leave empty for an unauthenticated relay." ;
+        sh:datatype xsd:string ;
+        sh:nodeKind sh:Literal ;
+        sh:maxCount 1 ;
+        sh:order 1 ;
+        sh:group smtp:AuthenticationGroup ;
+        contreforts:configField "username" ;
+    ] ;
+
+    sh:property [
+        sh:path smtp:smtpPassword ;
+        sh:name "Password" ;
+        sh:description "SMTP password. Leave empty for an unauthenticated relay." ;
+        sh:datatype xsd:string ;
+        sh:nodeKind sh:Literal ;
+        sh:maxCount 1 ;
+        sh:order 2 ;
+        sh:group smtp:AuthenticationGroup ;
+        contreforts:secret true ;
+        contreforts:configField "password" ;
+    ] .

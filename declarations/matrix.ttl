@@ -1,0 +1,96 @@
+########################################################################
+# matrix -- declaration for the config-only `matrix` connector kind.
+#
+# No connector crate exists for this kind, so it ships with
+# contreforts-config itself (contreforts/contreforts-deepthought-bot P2-16).
+# Class and field names match what `ConfigGraph::set_matrix_connector`
+# writes (src/config_graph.rs, `MatrixConnectorConfig`): `MatrixConnector`,
+# and the field keys label, homeserverUrl, accessToken, deviceId, userId.
+########################################################################
+
+@prefix rdfs:        <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd:         <http://www.w3.org/2001/XMLSchema#> .
+@prefix sh:          <http://www.w3.org/ns/shacl#> .
+@prefix contreforts: <https://contreforts.ds-labs.org/ontologies/declaration#> .
+@prefix matrix:      <https://contreforts.ds-labs.org/ontologies/matrix#> .
+
+matrix:ConnectionGroup a sh:PropertyGroup ;
+    rdfs:label "Connection" ;
+    sh:order 1 .
+
+matrix:DeviceGroup a sh:PropertyGroup ;
+    rdfs:label "Device" ;
+    sh:order 2 .
+
+matrix:MatrixConnectorShape a sh:NodeShape ;
+    sh:targetClass matrix:MatrixConnector ;
+    contreforts:category "agent" ;
+    rdfs:label "Matrix" ;
+    sh:description "A Matrix account the agent and workflows post messages with." ;
+
+    sh:property [
+        sh:path matrix:label ;
+        sh:name "Label" ;
+        sh:description "Short identifier for this instance (e.g. \"main\", \"support\"). Allows several Matrix connectors per company." ;
+        sh:datatype xsd:string ;
+        sh:nodeKind sh:Literal ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:minLength 1 ;
+        sh:order 1 ;
+        sh:group matrix:ConnectionGroup ;
+    ] ;
+
+    sh:property [
+        sh:path matrix:homeserverUrl ;
+        sh:name "Homeserver URL" ;
+        sh:description "Base URL of the homeserver (e.g. https://matrix.example.com)." ;
+        sh:datatype xsd:string ;
+        sh:nodeKind sh:Literal ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:pattern "^https?://[^\\s]+$" ;
+        sh:order 2 ;
+        sh:group matrix:ConnectionGroup ;
+        contreforts:configField "homeserver_url" ;
+    ] ;
+
+    sh:property [
+        sh:path matrix:accessToken ;
+        sh:name "Access token" ;
+        sh:description "Access token of the bot user." ;
+        sh:datatype xsd:string ;
+        sh:nodeKind sh:Literal ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:minLength 1 ;
+        sh:order 3 ;
+        sh:group matrix:ConnectionGroup ;
+        contreforts:secret true ;
+        contreforts:configField "access_token" ;
+    ] ;
+
+    sh:property [
+        sh:path matrix:userId ;
+        sh:name "User ID" ;
+        sh:description "Fully qualified user ID of the bot (e.g. @bot:example.com)." ;
+        sh:datatype xsd:string ;
+        sh:nodeKind sh:Literal ;
+        sh:maxCount 1 ;
+        sh:pattern "^@[^:\\s]+:[^\\s]+$" ;
+        sh:order 1 ;
+        sh:group matrix:DeviceGroup ;
+        contreforts:configField "user_id" ;
+    ] ;
+
+    sh:property [
+        sh:path matrix:deviceId ;
+        sh:name "Device ID" ;
+        sh:description "Device ID for end-to-end encryption. Optional." ;
+        sh:datatype xsd:string ;
+        sh:nodeKind sh:Literal ;
+        sh:maxCount 1 ;
+        sh:order 2 ;
+        sh:group matrix:DeviceGroup ;
+        contreforts:configField "device_id" ;
+    ] .
