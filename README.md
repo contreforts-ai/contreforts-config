@@ -9,11 +9,8 @@ contreforts/contreforts-workspace#20), and implements the store-separation
 design decided in contreforts/contreforts-workspace#18 — its own store, its
 own path, its own lifecycle, with no dependency on `contreforts-kg`.
 
-## Declarations for config-only kinds
+## Declarations
 
-`smtp` and `matrix` have no connector crate, so their SHACL declarations ship here, in
-`declarations/` and as `contreforts_config::declarations::{SMTP_DECLARATION_TTL,
-MATRIX_DECLARATION_TTL, all}`. A host appends `declarations::all()` to the shapes it passes to
-`ConnectorValidator::new`, next to the product declarations. Once declared, a kind's fields are
-read and written in its own namespace (`.../ontologies/smtp#`, `.../ontologies/matrix#`), not
-`CORE_NS`.
+This crate declares no connector kinds. Connector crates and hosts ship their SHACL
+declarations and pass them to `ConnectorValidator::new`. The `smtp` and `matrix` declarations
+live in `contreforts-connector-mail` and contreforts-deepthought-bot (#25).
