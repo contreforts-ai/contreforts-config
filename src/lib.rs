@@ -51,7 +51,7 @@ pub use config_graph::{
     O365ConnectorConfig, OntologyFormat, PennylaneConnectorConfig, SmtpConnectorConfig,
     SmtpTlsMode, SparqlTemplateConfig, StalwartConnectorConfig, TextMirrorConnectorConfig,
     VectorStoreColumnType, VectorStoreConnectorConfig, VectorStoreKind, VisioConnectorConfig,
-    all_connector_kinds, imported_ontology_graph_iri,
+    all_connector_kinds, imported_ontology_graph_iri, register_connector_kind,
 };
 pub use migration::{MigrationOutcome, verify_config_graph_copy};
 #[cfg(feature = "legacy-combined-store-migration")]
