@@ -38,7 +38,6 @@
 //! behind the third row.
 
 pub mod config_graph;
-pub mod declarations;
 pub mod error;
 pub mod migration;
 mod persistence;
