@@ -896,14 +896,86 @@ const ALL_CONNECTOR_DESCRIPTORS: &[ConnectorDescriptor] = &[
     TEXT_MIRROR,
 ];
 
+/// Connector kinds a host registered at start-up ([`register_connector_kind`]), next to
+/// `ALL_CONNECTOR_DESCRIPTORS`. Each entry is leaked once, on first registration, so the rest of
+/// this module can keep handing out `&'static ConnectorDescriptor`s.
+static REGISTERED_DESCRIPTORS: std::sync::RwLock<Vec<&'static ConnectorDescriptor>> =
+    std::sync::RwLock::new(Vec::new());
+
+/// The built-in descriptors followed by the host-registered ones.
+fn connector_descriptors() -> Vec<&'static ConnectorDescriptor> {
+    let registered = REGISTERED_DESCRIPTORS
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    ALL_CONNECTOR_DESCRIPTORS
+        .iter()
+        .chain(registered.iter().copied())
+        .collect()
+}
+
+/// Register a connector kind this crate does not know, so a host can store instances of a kind
+/// it declares itself (its own `declaration.ttl` in the product graph) through the declared
+/// routes: [`ConfigGraph::get_declared_connector`], [`ConfigGraph::set_declared_connector`],
+/// [`ConfigGraph::list_declared_connector_labels`] and [`ConfigGraph::remove_connector`].
+///
+/// Call it at start-up, before building the `ConnectorValidator` (which takes
+/// [`all_connector_kinds`]). `type_name` is the local name of the declaration's
+/// `sh:targetClass`. `singleton` must match the declaration: `true` when it declares no `label`
+/// property, which also fixes the instance's IRI shape.
+///
+/// Registering the same `(kind, type_name, singleton)` twice is a no-op. Re-registering a kind
+/// with another shape, or one that collides with a built-in kind, is an error.
+pub fn register_connector_kind(
+    kind: &str,
+    type_name: &str,
+    singleton: bool,
+) -> std::result::Result<(), ConfigGraphError> {
+    let valid_kind = !kind.is_empty()
+        && kind
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+    let valid_type = !type_name.is_empty() && type_name.bytes().all(|b| b.is_ascii_alphanumeric());
+    if !valid_kind || !valid_type {
+        return Err(ConfigGraphError::InvalidIri(format!(
+            "invalid connector kind registration ({kind:?}, {type_name:?}): the kind is \
+             [a-z0-9_-]+ and the type name [A-Za-z0-9]+"
+        )));
+    }
+    let mut registered = REGISTERED_DESCRIPTORS
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let existing = ALL_CONNECTOR_DESCRIPTORS
+        .iter()
+        .chain(registered.iter().copied())
+        .find(|d| d.kind == kind);
+    if let Some(d) = existing {
+        return if d.type_name == type_name
+            && d.singleton == singleton
+            && !ALL_CONNECTOR_DESCRIPTORS.iter().any(|b| b.kind == kind)
+        {
+            Ok(())
+        } else {
+            Err(ConfigGraphError::InvalidIri(format!(
+                "connector kind '{kind}' is already known with another shape"
+            )))
+        };
+    }
+    registered.push(Box::leak(Box::new(ConnectorDescriptor {
+        kind: Box::leak(kind.to_string().into_boxed_str()),
+        type_name: Box::leak(type_name.to_string().into_boxed_str()),
+        singleton,
+    })));
+    Ok(())
+}
+
 /// Every connector kind's `(kind, type_name)` pair, read off `ALL_CONNECTOR_DESCRIPTORS` --
 /// the same single source of truth `write_connector` and `remove_connector` already use --
 /// rather than a second, parallel list. `ConnectorValidator::new` (contreforts-kg#19) takes
 /// this to compute which kinds have no declared shape, independent of any write ever
 /// happening (e.g. at process startup, before the first request).
 pub fn all_connector_kinds() -> Vec<(&'static str, &'static str)> {
-    ALL_CONNECTOR_DESCRIPTORS
-        .iter()
+    connector_descriptors()
+        .into_iter()
         .map(|d| (d.kind, d.type_name))
         .collect()
 }
@@ -1684,6 +1756,29 @@ impl<'a> ConfigGraph<'a> {
             .collect())
     }
 
+    /// Labels of every configured instance of a declared, label-scoped `kind` for a company,
+    /// unsorted. For a singleton kind, `["default"]` when it is configured and `[]` otherwise
+    /// (singletons carry no label). Errors like [`Self::get_declared_connector`] for an unknown
+    /// or undeclared kind.
+    pub fn list_declared_connector_labels(
+        &self,
+        company_slug: &str,
+        kind: &str,
+    ) -> Result<Vec<String>> {
+        let (descriptor, _) = self.resolve_declared_connector(kind)?;
+        if descriptor.singleton {
+            let configured = self
+                .get_declared_connector(company_slug, kind, None)?
+                .is_some();
+            return Ok(if configured {
+                vec!["default".to_string()]
+            } else {
+                Vec::new()
+            });
+        }
+        self.list_connector_labels(company_slug, descriptor)
+    }
+
     // ── Generic declared-vocabulary connector read/write ─────────────────────
     //
     // Phase F W6 (contreforts/contreforts-config#11). `get_declared_connector` /
@@ -1733,8 +1828,8 @@ impl<'a> ConfigGraph<'a> {
         &self,
         kind: &str,
     ) -> Result<(&'static ConnectorDescriptor, &'a ConnectorIris)> {
-        let descriptor = ALL_CONNECTOR_DESCRIPTORS
-            .iter()
+        let descriptor = connector_descriptors()
+            .into_iter()
             .find(|d| d.kind == kind)
             .ok_or_else(|| {
                 ConfigGraphError::InvalidIri(format!(
@@ -3351,7 +3446,7 @@ impl<'a> ConfigGraph<'a> {
         company_slug: &str,
         kb_label: &str,
     ) -> Result<Option<(&'static str, Option<String>)>> {
-        for descriptor in ALL_CONNECTOR_DESCRIPTORS {
+        for descriptor in connector_descriptors() {
             if descriptor.singleton {
                 if self
                     .get_connector_target_kb(company_slug, descriptor.kind, None)?
@@ -4085,8 +4180,8 @@ impl<'a> ConfigGraph<'a> {
             }
         };
         if !kb_graphs.is_empty() {
-            let connector_type_iris = ALL_CONNECTOR_DESCRIPTORS
-                .iter()
+            let connector_type_iris = connector_descriptors()
+                .into_iter()
                 .map(|d| (d.kind, self.connector_namespace(d).class_iri(d)));
             let agent_type_iri = std::iter::once(("agent", format!("{CORE_NS}Agent")));
             for (kind, type_iri) in connector_type_iris.chain(agent_type_iri) {
@@ -4606,8 +4701,8 @@ impl<'a> ConfigGraph<'a> {
         // and their singleton/labelled shape now live in exactly one place —
         // `ALL_CONNECTOR_DESCRIPTORS` — so this collapses to the two shapes that actually
         // differ: singleton (no label) versus label-scoped (label, defaulting to "default").
-        let descriptor = ALL_CONNECTOR_DESCRIPTORS
-            .iter()
+        let descriptor = connector_descriptors()
+            .into_iter()
             .find(|d| d.kind == connector_type)
             .ok_or_else(|| {
                 ConfigGraphError::InvalidIri(format!(
