@@ -160,7 +160,11 @@ fn a_changed_destination_without_its_secret_is_refused_and_nothing_is_written() 
         refusal(fx.forgejo(&[("instanceUrl", Some("https://attacker.example"))]));
     assert_eq!(changed, ["instanceUrl"]);
     assert_eq!(missing, ["token"]);
-    assert_eq!(fx.stored("forgejo", Some("main")), before, "nothing was written");
+    assert_eq!(
+        fx.stored("forgejo", Some("main")),
+        before,
+        "nothing was written"
+    );
 
     let rendered = fx
         .forgejo(&[("instanceUrl", Some("https://attacker.example"))])
@@ -209,17 +213,26 @@ fn clearing_a_destination_is_a_change_and_a_later_new_one_still_needs_the_secret
     let fx = saved_forgejo();
     // The clear itself moves the secret (for a field with a default, to the default).
     let (changed, missing) = refusal(fx.forgejo(&[("instanceUrl", None)]));
-    assert_eq!((changed, missing), (vec!["instanceUrl".into()], vec!["token".into()]));
+    assert_eq!(
+        (changed, missing),
+        (vec!["instanceUrl".into()], vec!["token".into()])
+    );
 
     // Cleared together with a re-sent secret, the destination is now unset...
     fx.forgejo(&[("instanceUrl", None), ("token", Some("s3cret"))])
         .expect("cleared with the secret re-sent");
-    assert!(!fx.stored("forgejo", Some("main")).contains_key("instanceUrl"));
+    assert!(
+        !fx.stored("forgejo", Some("main"))
+            .contains_key("instanceUrl")
+    );
 
     // ...and setting a new one without the secret is still a change from "unset".
     let (changed, missing) =
         refusal(fx.forgejo(&[("instanceUrl", Some("https://attacker.example"))]));
-    assert_eq!((changed, missing), (vec!["instanceUrl".into()], vec!["token".into()]));
+    assert_eq!(
+        (changed, missing),
+        (vec!["instanceUrl".into()], vec!["token".into()])
+    );
 }
 
 #[test]
@@ -234,7 +247,11 @@ fn every_stored_secret_bound_to_a_changed_destination_must_be_re_sent() {
         ("instanceUrl", Some("https://attacker.example")),
         ("apiKey", Some("key2")),
     ]));
-    assert_eq!(missing, ["apiSecret"], "one re-sent secret does not cover the other");
+    assert_eq!(
+        missing,
+        ["apiSecret"],
+        "one re-sent secret does not cover the other"
+    );
 
     fx.erpnext(&[
         ("instanceUrl", Some("https://erp2.example.org")),

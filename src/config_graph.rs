@@ -40,7 +40,7 @@
 //! contreforts-kg#21 -- only the *class and predicate* IRIs used at each of those subjects
 //! move.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use oxigraph::io::RdfFormat;
 use oxigraph::model::*;
@@ -48,7 +48,8 @@ use serde::{Deserialize, Serialize};
 
 use contreforts_core::namespaces::{self, CONFIG_GRAPH, CORE_NS, RDF};
 use contreforts_declaration::{
-    ConnectorDeclarations, ConnectorIris, ConnectorValidator, VariantRule, WriteIntent,
+    ConnectorDeclarations, ConnectorIris, ConnectorValidator, SecretBinding, VariantRule,
+    WriteIntent,
 };
 
 use crate::error::{ConfigGraphError, Result};
@@ -1281,6 +1282,47 @@ const XSD_ANY_URI: &str = "http://www.w3.org/2001/XMLSchema#anyURI";
 /// this is the generic route's own step, and both `get_declared_connector` and
 /// `set_declared_connector` must apply it identically or reads and writes address different
 /// subjects.
+/// `set_declared_connector`'s secret-destination refusal (contreforts/contreforts-config#28).
+///
+/// A destination differs when the patch names it and its value, trimmed, is not the stored one,
+/// trimmed; `None`, absent and empty all read as "no destination". A secret is missing when it is
+/// stored non-empty and the patch neither sets nor clears it. Only the destinations of missing
+/// secrets are reported as `changed`.
+fn refuse_secret_destination_change(
+    stored: &BTreeMap<String, String>,
+    patch: &BTreeMap<String, Option<String>>,
+    bindings: &[SecretBinding],
+) -> Result<()> {
+    let destination = |value: Option<&str>| value.map(str::trim).unwrap_or("").to_string();
+    let differs = |field: &String| {
+        patch.get(field).is_some_and(|new| {
+            destination(new.as_deref()) != destination(stored.get(field).map(String::as_str))
+        })
+    };
+    let mut changed = BTreeSet::new();
+    let mut missing = BTreeSet::new();
+    for binding in bindings {
+        let held = stored
+            .get(&binding.secret)
+            .is_some_and(|value| !value.is_empty());
+        if !held || patch.contains_key(&binding.secret) {
+            continue;
+        }
+        let moved: Vec<&String> = binding.sends_to.iter().filter(|f| differs(f)).collect();
+        if !moved.is_empty() {
+            changed.extend(moved.into_iter().cloned());
+            missing.insert(binding.secret.clone());
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(ConfigGraphError::SecretDestinationChanged {
+        changed: changed.into_iter().collect(),
+        missing: missing.into_iter().collect(),
+    })
+}
+
 fn normalised_connector_label(
     descriptor: &ConnectorDescriptor,
     label: Option<&str>,
@@ -1954,6 +1996,23 @@ impl<'a> ConfigGraph<'a> {
     /// a no-op for the five of the seven declared kinds that declare no `sh:xone` (erpnext,
     /// pennylane, forgejo, gitlab, stalwart).
     ///
+    /// # Secret destinations
+    ///
+    /// `secret_bindings` carries W4's [`SecretBinding`]s for `kind` (`contreforts:sendsTo`,
+    /// contreforts/contreforts-config#28): each secret field and the fields that say where it is
+    /// sent. A patch that changes a bound field of a stored connector, and neither re-sends nor
+    /// clears (`None`) a stored, non-empty secret bound to it, is refused with
+    /// [`ConfigGraphError::SecretDestinationChanged`]: by "absent key = unchanged" the stored
+    /// secret would otherwise stay, and the next connection would send it to the new
+    /// destination. Clearing a destination is a change too (a field with a default falls back to
+    /// it). The comparison trims both sides, and treats `None` and an empty value alike, since
+    /// nothing between the route and the store normalises a value. Checked against the read the
+    /// merge starts from, inside this call, so it holds as far as the write itself does (see the
+    /// section comment above on atomicity).
+    ///
+    /// A parameter for the same reason `variants` is: this crate holds no declaration. An empty
+    /// slice means "no bindings" and checks nothing.
+    ///
     /// # `label` is the IRI segment and a declared field at once
     ///
     /// On five of the seven kinds `label` is simultaneously an IRI segment and a declared
@@ -1980,6 +2039,9 @@ impl<'a> ConfigGraph<'a> {
     /// of a secret the silent branch is a write the client reads back as success while the value
     /// was never stored. Unregistered company: `Err` from `require_company`.
     ///
+    /// A changed destination whose stored secret is left out: `SecretDestinationChanged`, see
+    /// above.
+    ///
     /// Every refusal above happens before the merge and before any store mutation, so a rejected
     /// patch writes nothing at all and leaves the stored connector untouched.
     ///
@@ -1992,6 +2054,7 @@ impl<'a> ConfigGraph<'a> {
         label: Option<&str>,
         patch: &BTreeMap<String, Option<String>>,
         variants: &[VariantRule],
+        secret_bindings: &[SecretBinding],
     ) -> Result<()> {
         self.require_company(company_slug)?;
         let (descriptor, iris) = self.resolve_declared_connector(kind)?;
@@ -2040,16 +2103,19 @@ impl<'a> ConfigGraph<'a> {
 
         let names = Self::declared_field_names(iris);
         let read_fields: Vec<(&str, bool)> = names.iter().map(|name| (*name, false)).collect();
+        let stored = self.fetch_connector(
+            company_slug,
+            descriptor,
+            normalised.as_deref(),
+            &read_fields,
+        )?;
+        // Against the read the merge starts from, so the check and the write see one state.
+        if let Some(stored) = &stored {
+            refuse_secret_destination_change(stored, patch, secret_bindings)?;
+        }
         // `unwrap_or_default` is the create case: nothing stored yet, so the merge starts empty
         // and the patch is the whole connector.
-        let mut merged = self
-            .fetch_connector(
-                company_slug,
-                descriptor,
-                normalised.as_deref(),
-                &read_fields,
-            )?
-            .unwrap_or_default();
+        let mut merged = stored.unwrap_or_default();
 
         for (key, value) in patch {
             match value {

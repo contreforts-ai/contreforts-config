@@ -281,6 +281,7 @@ fn an_unrecognised_discriminant_is_refused_with_no_validator_wired() {
                     ("password", Some("hunter2")),
                 ]),
                 &caldav_variants(),
+                &[],
             )
             .expect_err(&format!("authMode={bogus:?} names no alternative"));
 
@@ -334,6 +335,7 @@ fn every_declared_discriminant_value_is_still_accepted() {
             Some("main"),
             &patch(&fields),
             &caldav_variants(),
+            &[],
         )
         .unwrap_or_else(|e| panic!("authMode={mode:?} is declared and must store: {e}"));
     }
@@ -362,6 +364,7 @@ fn no_rules_supplied_means_no_discriminant_check() {
             ("instanceUrl", Some("https://dav.example.com")),
             ("authMode", Some("bogus")),
         ]),
+        &[],
         &[],
     )
     .expect("with no rules there is nothing to validate the discriminant against");
@@ -539,6 +542,7 @@ fn set_declared_connector_preserves_the_target_kb_link() {
         "forgejo",
         Some("main"),
         &patch(&[("token", Some("t1"))]),
+        &[],
         &[],
     )
     .expect("re-saving one field through the generic route succeeds");
@@ -735,6 +739,7 @@ fn omitting_a_key_keeps_the_stored_secret_with_a_validator_wired() {
             ("refreshToken", Some("refresh-secret-xyz")),
         ]),
         &o365_variants(),
+        &[],
     )
     .expect("the initial delegated o365 connector stores");
 
@@ -751,6 +756,7 @@ fn omitting_a_key_keeps_the_stored_secret_with_a_validator_wired() {
             ("userPrincipal", Some("user@example.com")),
         ]),
         &o365_variants(),
+        &[],
     )
     .expect("a patch omitting the elided secret must be accepted, not rejected");
 
@@ -815,6 +821,7 @@ fn omitting_a_key_keeps_the_stored_secret_with_no_validator_wired() {
             ("password", Some("hunter2")),
         ]),
         &caldav_variants(),
+        &[],
     )
     .expect("the initial basic caldav connector stores");
 
@@ -829,6 +836,7 @@ fn omitting_a_key_keeps_the_stored_secret_with_no_validator_wired() {
             ("username", Some("alice")),
         ]),
         &caldav_variants(),
+        &[],
     )
     .expect("a patch omitting the elided password is accepted with no validator wired");
 
@@ -880,6 +888,7 @@ fn an_explicit_none_clears_the_field() {
             ("refreshToken", Some("refresh-secret-xyz")),
         ]),
         &o365_variants(),
+        &[],
     )
     .expect("the initial delegated o365 connector stores");
 
@@ -896,6 +905,7 @@ fn an_explicit_none_clears_the_field() {
             ("refreshToken", None),
         ]),
         &o365_variants(),
+        &[],
     )
     .expect("clearing an optional secret succeeds");
 
@@ -947,6 +957,7 @@ fn an_explicit_some_sets_the_field() {
             ("refreshToken", Some("refresh-old")),
         ]),
         &o365_variants(),
+        &[],
     )
     .unwrap();
 
@@ -956,6 +967,7 @@ fn an_explicit_some_sets_the_field() {
         Some("main"),
         &patch(&[("refreshToken", Some("refresh-new"))]),
         &o365_variants(),
+        &[],
     )
     .expect("a one-key patch setting a value succeeds");
 
@@ -1012,6 +1024,7 @@ fn omitting_caldav_password_under_basic_is_rejected_by_validation_not_saved_by_t
             ("password", Some("hunter2")),
         ]),
         &caldav_variants(),
+        &[],
     )
     .unwrap();
 
@@ -1023,6 +1036,7 @@ fn omitting_caldav_password_under_basic_is_rejected_by_validation_not_saved_by_t
         Some("main"),
         &patch(&[("password", None)]),
         &caldav_variants(),
+        &[],
     );
     let err = result.expect_err(
         "clearing caldav:password while authMode is `basic` must be rejected: it satisfies \
@@ -1069,6 +1083,7 @@ fn an_empty_string_on_a_string_field_stores_an_empty_literal() {
             ("userPrincipal", Some("user@example.com")),
         ]),
         &o365_variants(),
+        &[],
     )
     .unwrap();
 
@@ -1078,6 +1093,7 @@ fn an_empty_string_on_a_string_field_stores_an_empty_literal() {
         Some("main"),
         &patch(&[("userPrincipal", Some(""))]),
         &o365_variants(),
+        &[],
     )
     .expect("an empty string on an xsd:string field is a legitimate value");
 
@@ -1128,6 +1144,7 @@ fn an_empty_string_on_an_integer_field_is_rejected_and_stores_nothing() {
             ("listenPort", Some("8080")),
         ]),
         &[],
+        &[],
     )
     .expect("a well-formed stalwart connector stores");
 
@@ -1137,6 +1154,7 @@ fn an_empty_string_on_an_integer_field_is_rejected_and_stores_nothing() {
             "stalwart",
             Some("main"),
             &patch(&[("listenPort", Some(""))]),
+            &[],
             &[],
         )
         .expect_err(
@@ -1199,6 +1217,7 @@ fn a_variant_switch_drops_the_target_variants_excluded_fields() {
             ("password", Some("hunter2")),
         ]),
         &caldav_variants(),
+        &[],
     )
     .expect("the initial basic caldav connector stores");
 
@@ -1208,6 +1227,7 @@ fn a_variant_switch_drops_the_target_variants_excluded_fields() {
         Some("main"),
         &patch(&[("authMode", Some("bearer")), ("token", Some("bearer-tok"))]),
         &caldav_variants(),
+        &[],
     )
     .expect(
         "switching to bearer must succeed: the target variant's excluded fields are dropped \
@@ -1266,6 +1286,7 @@ fn a_variant_switch_drops_excluded_fields_in_the_other_direction_too() {
             ("refreshToken", Some("refresh-secret-xyz")),
         ]),
         &o365_variants(),
+        &[],
     )
     .expect("the initial delegated o365 connector stores");
 
@@ -1280,6 +1301,7 @@ fn a_variant_switch_drops_excluded_fields_in_the_other_direction_too() {
             ("clientSecret", Some("csec")),
         ]),
         &o365_variants(),
+        &[],
     )
     .expect("switching to client_credentials must succeed");
 
@@ -1335,6 +1357,7 @@ fn a_variant_switch_drops_excluded_fields_with_no_validator_wired() {
             ("password", Some("hunter2")),
         ]),
         &caldav_variants(),
+        &[],
     )
     .expect("the initial basic caldav connector stores");
 
@@ -1344,6 +1367,7 @@ fn a_variant_switch_drops_excluded_fields_with_no_validator_wired() {
         Some("main"),
         &patch(&[("authMode", Some("bearer")), ("token", Some("bearer-tok"))]),
         &caldav_variants(),
+        &[],
     )
     .expect("switching to bearer succeeds -- with no validator wired nothing rejects it");
 
@@ -1394,6 +1418,7 @@ fn variant_reconciliation_is_a_no_op_for_a_kind_with_no_variants() {
             ("token", Some("t0")),
         ]),
         &[],
+        &[],
     )
     .expect("a no-variant kind stores with an empty rule set");
 
@@ -1402,6 +1427,7 @@ fn variant_reconciliation_is_a_no_op_for_a_kind_with_no_variants() {
         "forgejo",
         Some("main"),
         &patch(&[("token", Some("t1"))]),
+        &[],
         &[],
     )
     .expect("and updates with an empty rule set");
@@ -1455,6 +1481,7 @@ fn a_patch_renaming_the_label_is_rejected_naming_both_values() {
             ("token", Some("t0")),
         ]),
         &[],
+        &[],
     )
     .unwrap();
 
@@ -1464,6 +1491,7 @@ fn a_patch_renaming_the_label_is_rejected_naming_both_values() {
             "forgejo",
             Some("old"),
             &patch(&[("label", Some("new"))]),
+            &[],
             &[],
         )
         .expect_err("renaming a connector through this path must be rejected, not performed");
@@ -1527,6 +1555,7 @@ fn an_explicit_none_on_label_is_absorbed_rather_than_stranding_the_connector() {
             ("token", Some("t0")),
         ]),
         &[],
+        &[],
     )
     .expect("the initial forgejo connector stores");
 
@@ -1536,6 +1565,7 @@ fn an_explicit_none_on_label_is_absorbed_rather_than_stranding_the_connector() {
         "forgejo",
         Some("main"),
         &patch(&[("label", None), ("token", Some("t1"))]),
+        &[],
         &[],
     )
     .expect("a patch clearing `label` must be absorbed, not rejected and not performed");
@@ -1602,6 +1632,7 @@ fn a_create_that_omits_label_takes_it_from_the_normalised_label_argument() {
             ("token", Some("t0")),
         ]),
         &[],
+        &[],
     )
     .expect("a create that omits `label` must succeed, not fail its own sh:minCount 1");
 
@@ -1659,6 +1690,7 @@ fn a_label_scoped_kind_normalises_a_missing_label_to_default() {
             ("token", Some("t0")),
         ]),
         &[],
+        &[],
     )
     .expect("a label-scoped kind written with label: None normalises to \"default\"");
 
@@ -1714,6 +1746,7 @@ fn a_singleton_kind_forces_the_label_to_none() {
             ("apiKey", Some("k")),
             ("apiSecret", Some("s")),
         ]),
+        &[],
         &[],
     )
     .expect("a singleton kind ignores the label argument rather than rejecting it");
@@ -1774,6 +1807,7 @@ fn an_unknown_patch_key_is_rejected_naming_the_key() {
                 ("tokenn", Some("typo-value")),
             ]),
             &[],
+            &[],
         )
         .expect_err("an undeclared patch key must be rejected, not discarded");
 
@@ -1820,6 +1854,7 @@ fn an_unknown_kind_is_rejected_naming_the_kind_from_both_methods() {
             Some("main"),
             &patch(&[("token", Some("t"))]),
             &[],
+            &[],
         )
         .expect_err("set_declared_connector must reject an unknown kind");
     assert!(
@@ -1858,6 +1893,7 @@ fn a_kind_with_no_declaration_is_rejected_by_both_methods() {
             "gitlab",
             Some("main"),
             &patch(&[("token", Some("t"))]),
+            &[],
             &[],
         )
         .expect_err("set_declared_connector must reject an undeclared kind");
@@ -1919,6 +1955,7 @@ fn a_partially_populated_connector_still_reads_back() {
             ("token", Some("access-abc")),
         ]),
         &o365_variants(),
+        &[],
     )
     .unwrap();
 
@@ -1968,6 +2005,7 @@ fn a_nonexistent_company_errors_from_both_methods() {
             "forgejo",
             Some("main"),
             &patch(&[("token", Some("t"))]),
+            &[],
             &[],
         )
         .expect_err("writing for an unregistered company must be an Err");
@@ -2078,6 +2116,7 @@ fn a_generic_write_is_readable_by_the_typed_getter() {
             ("calendarHome", Some("/calendars/alice/")),
         ]),
         &caldav_variants(),
+        &[],
     )
     .unwrap();
 
@@ -2092,6 +2131,7 @@ fn a_generic_write_is_readable_by_the_typed_getter() {
         Some("main"),
         &patch(&[("calendarHome", Some("/calendars/alice/"))]),
         &caldav_variants(),
+        &[],
     )
     .unwrap();
 
@@ -2153,6 +2193,7 @@ fn clearing_a_typed_getters_required_field_hides_the_connector_from_it_but_not_f
             ("password", Some("hunter2")),
         ]),
         &caldav_variants(),
+        &[],
     )
     .unwrap();
     assert!(cg.get_caldav_connector("acme", "main").unwrap().is_some());
@@ -2163,6 +2204,7 @@ fn clearing_a_typed_getters_required_field_hides_the_connector_from_it_but_not_f
         Some("main"),
         &patch(&[("instanceUrl", None)]),
         &caldav_variants(),
+        &[],
     )
     .expect("with no validator wired, clearing a required field is not rejected");
 
