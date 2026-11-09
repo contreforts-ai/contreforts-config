@@ -62,6 +62,7 @@ fn a_registered_kind_round_trips_through_the_declared_api() {
             Some(label),
             &patch(&[("label", label), ("url", "https://w.example"), ("apiKey", "k")]),
             &[],
+            &[],
         )
         .unwrap();
     }
@@ -75,7 +76,7 @@ fn a_registered_kind_round_trips_through_the_declared_api() {
     assert_eq!(one.get("url").map(String::as_str), Some("https://w.example"));
 
     assert!(cg.list_declared_connector_labels("acme", "gadget").unwrap().is_empty());
-    cg.set_declared_connector("acme", "gadget", None, &patch(&[("key", "s")]), &[])
+    cg.set_declared_connector("acme", "gadget", None, &patch(&[("key", "s")]), &[], &[])
         .unwrap();
     assert_eq!(
         cg.list_declared_connector_labels("acme", "gadget").unwrap(),

@@ -375,6 +375,21 @@ pub enum ConfigGraphError {
     /// vocabulary was gone while it is still loaded and still being aligned against.
     #[error("imported ontology '{label}' is not registered -- nothing to remove")]
     ImportedOntologyUnregistered { label: String },
+
+    /// `ConfigGraph::set_declared_connector` refused a patch that changes where a stored secret
+    /// is sent (`changed`, the bound destination fields whose value differs from the stored
+    /// one) without re-sending or clearing that secret (`missing`, the stored non-empty secrets
+    /// bound to them). Keeping the secret would send it to the new destination on the next
+    /// connection (contreforts/contreforts-config#28). Both lists are field ids, sorted.
+    #[error(
+        "changing {} requires re-sending {}: a stored secret never follows a new destination",
+        changed.join(", "),
+        missing.join(", ")
+    )]
+    SecretDestinationChanged {
+        changed: Vec<String>,
+        missing: Vec<String>,
+    },
 }
 
 /// D5/D6/D8-discovery's guard rejections, each raised as one of the seven named variants above
