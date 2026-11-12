@@ -106,6 +106,7 @@ const PREFIXES: &str = r#"
     @prefix caldav:  <https://contreforts.ds-labs.org/ontologies/caldav#> .
     @prefix forgejo: <https://contreforts.ds-labs.org/ontologies/forgejo#> .
     @prefix erpnext: <https://contreforts.ds-labs.org/ontologies/erpnext#> .
+    @prefix pennylane: <https://contreforts.ds-labs.org/ontologies/pennylane#> .
     @prefix stalwart: <https://contreforts.ds-labs.org/ontologies/stalwart#> .
 "#;
 
@@ -193,16 +194,26 @@ const FORGEJO_TOP_LEVEL: &str = r#"
         sh:property [ sh:path forgejo:token ;       sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ] .
 "#;
 
-/// `crates/contreforts-connector-erpnext/declaration.ttl`'s four direct properties. The
-/// **singleton** kind (`ConnectorDescriptor.singleton == true`), and the only one in this file
-/// with no `label` property at all — both facts the label-normalisation tests turn on.
+/// `crates/contreforts-connector-erpnext/declaration.ttl`'s five direct properties. A
+/// **label-scoped** kind like forgejo: a company may hold several ERPNext instances.
 const ERPNEXT_TOP_LEVEL: &str = r#"
     erpnext:ErpNextConnectorShape a sh:NodeShape ;
         sh:targetClass erpnext:ErpNextConnector ;
+        sh:property [ sh:path erpnext:label ;       sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ] ;
         sh:property [ sh:path erpnext:companyName ; sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ] ;
         sh:property [ sh:path erpnext:instanceUrl ; sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ] ;
         sh:property [ sh:path erpnext:apiKey ;      sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ] ;
         sh:property [ sh:path erpnext:apiSecret ;   sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ] .
+"#;
+
+/// `crates/contreforts-connector-pennylane/declaration.ttl`'s two direct properties. The
+/// **singleton** kind (`ConnectorDescriptor.singleton == true`), and the only one in this file
+/// with no `label` property at all — both facts the label-normalisation tests turn on.
+const PENNYLANE_TOP_LEVEL: &str = r#"
+    pennylane:PennylaneConnectorShape a sh:NodeShape ;
+        sh:targetClass pennylane:PennylaneConnector ;
+        sh:property [ sh:path pennylane:token ;   sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ] ;
+        sh:property [ sh:path pennylane:baseUrl ; sh:datatype xsd:string ; sh:maxCount 1 ] .
 "#;
 
 /// Three of stalwart's sixteen properties, enough to drive the `xsd:integer` half of the
@@ -220,7 +231,7 @@ const STALWART_TOP_LEVEL: &str = r#"
 fn all_declarations_ttl() -> String {
     format!(
         "{PREFIXES}{O365_TOP_LEVEL}{O365_VARIANTS}{CALDAV_TOP_LEVEL}{CALDAV_VARIANTS}\
-         {FORGEJO_TOP_LEVEL}{ERPNEXT_TOP_LEVEL}{STALWART_TOP_LEVEL}"
+         {FORGEJO_TOP_LEVEL}{ERPNEXT_TOP_LEVEL}{PENNYLANE_TOP_LEVEL}{STALWART_TOP_LEVEL}"
     )
 }
 
@@ -1670,7 +1681,7 @@ fn a_create_that_omits_label_takes_it_from_the_normalised_label_argument() {
 /// by `label`'s own `sh:minCount 1` before it writes anything, and the IRI assertions below
 /// never run — the test would then be pinning SHACL rather than normalisation. Validation is
 /// also not what protects this in production: `ConfigGraph::new` leaves `validator: None`, and
-/// the two singleton kinds (`erpnext`, `pennylane`) declare no `label` property at all, so
+/// the singleton kind (`pennylane`) declares no `label` property at all, so
 /// there is no `sh:minCount` to catch the mirror-image mistake in
 /// `a_singleton_kind_forces_the_label_to_none` either.
 #[test]
@@ -1725,9 +1736,9 @@ fn a_label_scoped_kind_normalises_a_missing_label_to_default() {
 }
 
 /// Label normalisation, singleton half — the mirror image, which a normaliser that only handled
-/// one direction would fail. `erpnext` is `singleton: true`, so a label argument must be forced
-/// to `None`; otherwise `set_declared_connector("acme", "erpnext", Some("x"), …)` writes a
-/// three-segment IRI `get_erpnext_connector` never looks at.
+/// one direction would fail. `pennylane` is `singleton: true`, so a label argument must be forced
+/// to `None`; otherwise `set_declared_connector("acme", "pennylane", Some("x"), …)` writes a
+/// three-segment IRI `get_pennylane_connector` never looks at.
 #[test]
 fn a_singleton_kind_forces_the_label_to_none() {
     let (_dir, store) = store();
@@ -1738,25 +1749,23 @@ fn a_singleton_kind_forces_the_label_to_none() {
 
     cg.set_declared_connector(
         "acme",
-        "erpnext",
+        "pennylane",
         Some("x"),
         &patch(&[
-            ("companyName", Some("Acme Ltd")),
-            ("instanceUrl", Some("https://erp.example.com")),
-            ("apiKey", Some("k")),
-            ("apiSecret", Some("s")),
+            ("token", Some("t0k3n")),
+            ("baseUrl", Some("https://api.pennylane.example.com")),
         ]),
         &[],
         &[],
     )
     .expect("a singleton kind ignores the label argument rather than rejecting it");
 
-    let singleton_iri = namespaces::connector_iri("erpnext", "acme", None);
-    let labelled_iri = namespaces::connector_iri("erpnext", "acme", Some("x"));
+    let singleton_iri = namespaces::connector_iri("pennylane", "acme", None);
+    let labelled_iri = namespaces::connector_iri("pennylane", "acme", Some("x"));
     assert!(
         stored_triples(&store, &labelled_iri).is_empty(),
-        "an erpnext connector was written at the three-segment LABEL-SCOPED IRI \
-         {labelled_iri}, which `get_erpnext_connector` never reads and `remove_connector` \
+        "a pennylane connector was written at the three-segment LABEL-SCOPED IRI \
+         {labelled_iri}, which `get_pennylane_connector` never reads and `remove_connector` \
          never deletes. Stored there: {:?}",
         stored_triples(&store, &labelled_iri)
     );
@@ -1766,17 +1775,101 @@ fn a_singleton_kind_forces_the_label_to_none() {
     );
 
     let typed = cg
-        .get_erpnext_connector("acme")
+        .get_pennylane_connector("acme")
         .unwrap()
         .expect("the typed getter must read the same subject the generic writer wrote");
-    assert_eq!(typed.company_name, "Acme Ltd");
-    assert_eq!(typed.api_secret, "s");
+    assert_eq!(typed.token, "t0k3n");
 
     assert!(
-        cg.get_declared_connector("acme", "erpnext", Some("x"))
+        cg.get_declared_connector("acme", "pennylane", Some("x"))
             .unwrap()
             .is_some(),
         "and the generic reader must normalise the same way"
+    );
+}
+
+/// ERPNext is label-scoped: a company may hold several instances, each its own instance URL and
+/// API key/secret pair. Two declared writes under two labels land at two three-segment IRIs,
+/// each carrying its own `erpnext:label`, and the typed and generic readers see both. Nothing is
+/// written at the old two-segment singleton IRI.
+#[test]
+fn erpnext_is_label_scoped_and_holds_several_instances() {
+    let (_dir, store) = store();
+    add_company(&store, "acme");
+    let ttl = all_declarations_ttl();
+    let validator = validator_for(&ttl);
+    let cg = ConfigGraph::with_validator(&store, validator.declarations(), &validator);
+
+    for (label, url) in [
+        ("main", "https://erp.example.com"),
+        ("staging", "https://erp-staging.example.com"),
+    ] {
+        cg.set_declared_connector(
+            "acme",
+            "erpnext",
+            Some(label),
+            &patch(&[
+                ("companyName", Some("Acme Ltd")),
+                ("instanceUrl", Some(url)),
+                ("apiKey", Some("k")),
+                ("apiSecret", Some("s")),
+            ]),
+            &[],
+            &[],
+        )
+        .unwrap_or_else(|e| panic!("erpnext '{label}' stores: {e}"));
+    }
+
+    assert!(
+        stored_triples(&store, &namespaces::connector_iri("erpnext", "acme", None)).is_empty(),
+        "nothing may be written at the two-segment singleton IRI any more"
+    );
+    for (label, url) in [
+        ("main", "https://erp.example.com"),
+        ("staging", "https://erp-staging.example.com"),
+    ] {
+        let iri = namespaces::connector_iri("erpnext", "acme", Some(label));
+        let triples = stored_triples(&store, &iri);
+        assert!(
+            triples.contains(&(
+                "https://contreforts.ds-labs.org/ontologies/erpnext#label".to_string(),
+                label.to_string()
+            )),
+            "{iri} must carry its declared erpnext:label: {triples:?}"
+        );
+        let typed = cg
+            .get_erpnext_connector("acme", label)
+            .unwrap()
+            .unwrap_or_else(|| panic!("the typed getter finds '{label}'"));
+        assert_eq!(typed.label, label);
+        assert_eq!(typed.url, url);
+    }
+
+    let mut labels = cg
+        .list_declared_connector_labels("acme", "erpnext")
+        .unwrap();
+    labels.sort();
+    assert_eq!(labels, ["main", "staging"]);
+
+    // A missing label means "default", as for every label-scoped kind.
+    cg.set_declared_connector(
+        "acme",
+        "erpnext",
+        None,
+        &patch(&[
+            ("companyName", Some("Acme Ltd")),
+            ("instanceUrl", Some("https://erp-default.example.com")),
+            ("apiKey", Some("k")),
+            ("apiSecret", Some("s")),
+        ]),
+        &[],
+        &[],
+    )
+    .expect("erpnext with no label stores as 'default'");
+    assert!(
+        cg.get_erpnext_connector("acme", "default")
+            .unwrap()
+            .is_some()
     );
 }
 
@@ -2042,6 +2135,7 @@ fn field_iris_key_set_equals_the_declared_top_level_sh_path_set() {
         ("caldav", CALDAV_TOP_LEVEL),
         ("forgejo", FORGEJO_TOP_LEVEL),
         ("erpnext", ERPNEXT_TOP_LEVEL),
+        ("pennylane", PENNYLANE_TOP_LEVEL),
         ("stalwart", STALWART_TOP_LEVEL),
     ] {
         let declared: BTreeSet<String> = top_level

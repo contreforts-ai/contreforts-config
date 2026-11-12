@@ -1749,10 +1749,10 @@ fn list_companies_returns_all_registered() {
 }
 
 /// Restores `erpnext_connector_round_trip`, `set_erpnext_connector_requires_company` and
-/// `characterization_erpnext_connector_triples_are_pinned`. ERPNext has no declaration
-/// anywhere in this workspace (like nine of the eleven kinds), so it stays under `CORE_NS` --
-/// the same "not migrated yet" state the deleted characterization test pinned, restored here
-/// with the same hand-typed (never `CORE_NS`/`connector_iri`-derived) expected triples.
+/// `characterization_erpnext_connector_triples_are_pinned`. With no declaration wired
+/// (`ConnectorDeclarations::none()`), it stays under `CORE_NS`. ERPNext is label-scoped: the
+/// instance lives at the three-segment IRI `connector/erpnext/{slug}/{label}` and carries its
+/// `label`, like forgejo.
 #[test]
 fn erpnext_connector_round_trip_requires_a_company_and_stays_under_core_ns() {
     let (_dir, store) = store();
@@ -1762,6 +1762,7 @@ fn erpnext_connector_round_trip_requires_a_company_and_stays_under_core_ns() {
         .set_erpnext_connector(
             "missing",
             &ErpNextConnectorConfig {
+                label: "main".into(),
                 company_name: "X".into(),
                 url: "https://x".into(),
                 api_key: "k".into(),
@@ -1779,6 +1780,7 @@ fn erpnext_connector_round_trip_requires_a_company_and_stays_under_core_ns() {
     cg.set_erpnext_connector(
         "acme",
         &ErpNextConnectorConfig {
+            label: "main".into(),
             company_name: "Acme Co".into(),
             url: "https://acme.erpnext.com".into(),
             api_key: "key123".into(),
@@ -1788,9 +1790,10 @@ fn erpnext_connector_round_trip_requires_a_company_and_stays_under_core_ns() {
     .unwrap();
 
     let fetched = cg
-        .get_erpnext_connector("acme")
+        .get_erpnext_connector("acme", "main")
         .unwrap()
         .expect("connector present");
+    assert_eq!(fetched.label, "main");
     assert_eq!(fetched.company_name, "Acme Co");
     assert_eq!(fetched.url, "https://acme.erpnext.com");
     assert_eq!(fetched.api_key, "key123");
@@ -1798,11 +1801,23 @@ fn erpnext_connector_round_trip_requires_a_company_and_stays_under_core_ns() {
 
     // Hand-typed, not derived from CORE_NS/connector_iri -- same discipline as this file's other
     // characterization-style pins.
-    let conn_iri = "https://contreforts.ds-labs.org/data/connector/erpnext/acme";
+    assert!(
+        stored_triples(
+            &store,
+            "https://contreforts.ds-labs.org/data/connector/erpnext/acme"
+        )
+        .is_empty(),
+        "nothing is written at the old two-segment singleton IRI"
+    );
+    let conn_iri = "https://contreforts.ds-labs.org/data/connector/erpnext/acme/main";
     let mut expected = vec![
         (
             "http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string(),
             "https://contreforts.ds-labs.org/ontologies/core#ErpNextConnector".to_string(),
+        ),
+        (
+            "https://contreforts.ds-labs.org/ontologies/core#label".to_string(),
+            "main".to_string(),
         ),
         (
             "https://contreforts.ds-labs.org/ontologies/core#companyName".to_string(),
@@ -1823,6 +1838,81 @@ fn erpnext_connector_round_trip_requires_a_company_and_stays_under_core_ns() {
     ];
     expected.sort();
     assert_eq!(stored_triples(&store, conn_iri), expected);
+}
+
+/// ERPNext is not a singleton: it points at an instance URL with a `key:secret` token, and a
+/// company may hold several. Each label is its own instance; `list_erpnext_connectors` and
+/// `list_connectors` report them all, and `remove_connector` removes only the one named.
+#[test]
+fn a_company_holds_several_erpnext_instances() {
+    let (_dir, store, slug) = setup();
+    let cg = ConfigGraph::new(&store, ConnectorDeclarations::none());
+
+    for (label, url) in [
+        ("main", "https://erp.example.com"),
+        ("staging", "https://erp-staging.example.com"),
+    ] {
+        cg.set_erpnext_connector(
+            slug,
+            &ErpNextConnectorConfig {
+                label: label.into(),
+                company_name: "Acme".into(),
+                url: url.into(),
+                api_key: format!("key-{label}"),
+                api_secret: format!("secret-{label}"),
+            },
+        )
+        .unwrap();
+    }
+
+    let mut listed: Vec<(String, String)> = cg
+        .list_erpnext_connectors(slug)
+        .unwrap()
+        .into_iter()
+        .map(|c| (c.label, c.url))
+        .collect();
+    listed.sort();
+    assert_eq!(
+        listed,
+        [
+            ("main".to_string(), "https://erp.example.com".to_string()),
+            (
+                "staging".to_string(),
+                "https://erp-staging.example.com".to_string()
+            ),
+        ]
+    );
+
+    let mut all: Vec<(String, Option<String>)> = cg
+        .list_connectors(slug)
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c.connector_type().to_string(),
+                c.label().map(str::to_string),
+            )
+        })
+        .collect();
+    all.sort();
+    assert_eq!(
+        all,
+        [
+            ("erpnext".to_string(), Some("main".to_string())),
+            ("erpnext".to_string(), Some("staging".to_string())),
+        ]
+    );
+
+    cg.remove_connector(slug, "erpnext", Some("staging"))
+        .unwrap();
+    assert!(cg.get_erpnext_connector(slug, "staging").unwrap().is_none());
+    assert_eq!(
+        cg.get_erpnext_connector(slug, "main")
+            .unwrap()
+            .expect("the other instance stays")
+            .api_secret,
+        "secret-main"
+    );
 }
 
 /// Restores `gitlab_connector_round_trip` and `list_connectors_includes_gitlab` -- gitlab had
@@ -2006,6 +2096,7 @@ fn list_connectors_reports_every_kind_when_mixed() {
     cg.set_erpnext_connector(
         slug,
         &ErpNextConnectorConfig {
+            label: "default".into(),
             company_name: "Acme".into(),
             url: "https://x".into(),
             api_key: "k".into(),
