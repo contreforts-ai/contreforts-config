@@ -52,7 +52,7 @@ pub use config_graph::{
     VectorStoreColumnType, VectorStoreConnectorConfig, VectorStoreKind, VisioConnectorConfig,
     all_connector_kinds, imported_ontology_graph_iri, register_connector_kind,
 };
-pub use migration::{MigrationOutcome, verify_config_graph_copy};
+pub use migration::{MigrationOutcome, relabel_singleton_erpnext_connectors, verify_config_graph_copy};
 #[cfg(feature = "legacy-combined-store-migration")]
 pub use migration::{migrate_config_graph_if_needed, migrate_rocksdb_datadir_if_needed};
 // Deliberately *not* re-exported as a bare `Result` at this crate's root: this file's own
@@ -364,6 +364,19 @@ pub enum ConfigStoreError {
         source: std::io::Error,
     },
 
+    /// [`ConfigStore::open`] found an ERPNext instance stored at the old two-segment singleton IRI
+    /// `connector/erpnext/{slug}` while `connector/erpnext/{slug}/default`, where it would move
+    /// to, already holds an instance. Refused rather than merged: which of the two holds the
+    /// right credentials is for an operator to decide. Remove one of them (or give the
+    /// `default` instance another label) and start again. See
+    /// [`migration::relabel_singleton_erpnext_connectors`].
+    #[error(
+        "ERPNext is a labelled connector kind now: the instance stored at <{legacy}> would move \
+         to <{target}>, which already holds an instance -- refusing to merge the two; remove \
+         one of them from the config graph and start again"
+    )]
+    LegacyErpNextLabelTaken { legacy: String, target: String },
+
     /// [`ConfigStore::open`] found a persisted graph file that fails to parse, and none of its
     /// last `attempted` backup generations parse either. Refused rather than silently starting
     /// that graph empty -- this crate's recurring rule (contreforts-workspace#18) applied to
@@ -414,6 +427,10 @@ impl ConfigStore {
     /// deliberately left unloaded rather than resurrected). [`PRODUCT_GRAPH`] is never loaded
     /// here: it holds no persisted file at all, and starts empty until a caller reloads it from
     /// the binary's own compiled-in Turtle ([`Self::reload_product_graph`]).
+    ///
+    /// Then moves an ERPNext instance stored at the old singleton IRI to the label `default`
+    /// ([`migration::relabel_singleton_erpnext_connectors`]), refusing with
+    /// [`ConfigStoreError::LegacyErpNextLabelTaken`] when that label is already taken.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ConfigStoreError> {
         let path = path.as_ref();
         std::fs::create_dir_all(path).map_err(|source| ConfigStoreError::Open {
@@ -444,6 +461,8 @@ impl ConfigStore {
             })?;
             persistence::load_graph_with_recovery(&this.store, &path.join(&rel), &node)?;
         }
+
+        migration::relabel_singleton_erpnext_connectors(&this)?;
 
         Ok(this)
     }
