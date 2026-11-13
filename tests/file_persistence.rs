@@ -147,7 +147,8 @@ fn a_corrupted_active_file_recovers_from_the_newest_good_backup() {
     let file = dir.path().join("config_graph.ttl");
     std::fs::write(&file, b"this is not valid turtle {{{ at all").expect("corrupt the active file");
 
-    let recovered = ConfigStore::open(dir.path()).expect("open must recover from a backup, not error");
+    let recovered =
+        ConfigStore::open(dir.path()).expect("open must recover from a backup, not error");
     assert!(
         recovered
             .inner()
