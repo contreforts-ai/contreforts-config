@@ -129,7 +129,8 @@ fn all_quads(store: &Store) -> Vec<Quad> {
 /// Returns the exact CONFIG_GRAPH triple set written, so callers can assert the migrated content
 /// against it directly rather than re-deriving it.
 fn build_combined_store(path: &Path) -> BTreeSet<(String, String, String)> {
-    let scratch_dir = tempfile::tempdir().expect("tempdir for the fixture-generating scratch store");
+    let scratch_dir =
+        tempfile::tempdir().expect("tempdir for the fixture-generating scratch store");
     let store = config_store_at(&scratch_dir.path().join("scratch"));
     let cg = ConfigGraph::new(&store, ConnectorDeclarations::none());
 

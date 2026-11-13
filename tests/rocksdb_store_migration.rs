@@ -100,7 +100,8 @@ fn graph_quads(store: &Store, graph_iri: &str) -> BTreeSet<(String, String, Stri
 /// same reason: `ConfigStore` itself is no longer RocksDB-backed, so it can no longer double as
 /// this fixture's own on-disk format.
 fn build_legacy_rocksdb_datadir(path: &Path) -> BTreeSet<(String, String, String)> {
-    let scratch_dir = tempfile::tempdir().expect("tempdir for the fixture-generating scratch store");
+    let scratch_dir =
+        tempfile::tempdir().expect("tempdir for the fixture-generating scratch store");
     let store = config_store_at(&scratch_dir.path().join("scratch"));
     let cg = ConfigGraph::new(&store, ConnectorDeclarations::none());
 
@@ -246,8 +247,7 @@ fn re_running_migration_against_an_already_migrated_store_is_a_no_op() {
     build_legacy_rocksdb_datadir(datadir.path());
 
     let config_store = config_store_at(datadir.path());
-    let first =
-        migrate_rocksdb_datadir_if_needed(&config_store).expect("first migration succeeds");
+    let first = migrate_rocksdb_datadir_if_needed(&config_store).expect("first migration succeeds");
     assert!(
         matches!(first, MigrationOutcome::Migrated { .. }),
         "the first call against a fresh config store must actually migrate, got {first:?}"

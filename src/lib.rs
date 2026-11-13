@@ -52,7 +52,9 @@ pub use config_graph::{
     VectorStoreColumnType, VectorStoreConnectorConfig, VectorStoreKind, VisioConnectorConfig,
     all_connector_kinds, imported_ontology_graph_iri, register_connector_kind,
 };
-pub use migration::{MigrationOutcome, relabel_singleton_erpnext_connectors, verify_config_graph_copy};
+pub use migration::{
+    MigrationOutcome, relabel_singleton_erpnext_connectors, verify_config_graph_copy,
+};
 #[cfg(feature = "legacy-combined-store-migration")]
 pub use migration::{migrate_config_graph_if_needed, migrate_rocksdb_datadir_if_needed};
 // Deliberately *not* re-exported as a bare `Result` at this crate's root: this file's own
@@ -481,7 +483,11 @@ impl ConfigStore {
         Ok(self
             .select(&sparql)?
             .into_iter()
-            .filter_map(|row| row.into_iter().find(|(name, _)| name == "graph").map(|(_, v)| v))
+            .filter_map(|row| {
+                row.into_iter()
+                    .find(|(name, _)| name == "graph")
+                    .map(|(_, v)| v)
+            })
             .collect())
     }
 

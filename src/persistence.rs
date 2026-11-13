@@ -112,8 +112,8 @@ fn try_load_graph(store: &Store, path: &Path, graph: &NamedNode) -> Result<(), S
     store
         .clear_graph(graph)
         .map_err(|e| format!("clearing <{graph}> before load: {e}"))?;
-    let parser =
-        RdfParser::from_format(RdfFormat::Turtle).with_default_graph(GraphName::NamedNode(graph.clone()));
+    let parser = RdfParser::from_format(RdfFormat::Turtle)
+        .with_default_graph(GraphName::NamedNode(graph.clone()));
     store
         .load_from_slice(parser, &bytes)
         .map_err(|e| e.to_string())?;
@@ -164,11 +164,12 @@ pub(crate) fn load_graph_with_recovery(
                 "config store: recovered graph from backup after the active file was found corrupt",
             );
 
-            let recovered_bytes = fs::read(&candidate).map_err(|source| ConfigStoreError::PersistWrite {
-                graph: graph.as_str().to_string(),
-                path: path.to_path_buf(),
-                source,
-            })?;
+            let recovered_bytes =
+                fs::read(&candidate).map_err(|source| ConfigStoreError::PersistWrite {
+                    graph: graph.as_str().to_string(),
+                    path: path.to_path_buf(),
+                    source,
+                })?;
             // `path` itself is corrupt at this point, not a version worth keeping -- remove it
             // before re-persisting so `atomic_write_with_backups`'s rotation never carries the
             // corrupt file into `.bak.1` (which would both misrepresent it as the "most recent
