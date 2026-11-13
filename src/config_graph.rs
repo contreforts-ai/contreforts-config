@@ -27,7 +27,9 @@
 //! IRI patterns
 //! ------------
 //! Company             : `cfdata:company/{slug}`
-//! ERPNext connector   : `cfdata:connector/erpnext/{slug}`
+//! ERPNext connector   : `cfdata:connector/erpnext/{slug}/{label}` (a singleton at
+//!                       `cfdata:connector/erpnext/{slug}` until it became label-scoped;
+//!                       `ConfigStore::open` moves such an instance to the label `default`)
 //! Pennylane connector : `cfdata:connector/pennylane/{slug}`
 //! Forgejo connector   : `cfdata:connector/forgejo/{slug}/{label}`
 //! GitLab connector    : `cfdata:connector/gitlab/{slug}/{label}`
@@ -66,9 +68,12 @@ pub struct CompanyConfig {
     pub name: String,
 }
 
-/// Configuration for one ERPNext instance/company pair.
+/// Configuration for one ERPNext instance/company pair (multi-instance, label-scoped): an
+/// instance URL plus the API key/secret pair ERPNext sends as `Authorization: token key:secret`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ErpNextConnectorConfig {
+    /// Short label identifying this connector instance (e.g. `"main"`, `"staging"`).
+    pub label: String,
     /// The ERPNext *company name* (as stored in ERPNext itself).
     pub company_name: String,
     /// Base URL of the ERPNext instance (e.g. `"https://acme.erpnext.com"`).
@@ -738,6 +743,7 @@ impl ConnectorConfig {
     /// For multi-instance connectors, returns the label.
     pub fn label(&self) -> Option<&str> {
         match self {
+            Self::ErpNext(c) => Some(&c.label),
             Self::Forgejo(c) => Some(&c.label),
             Self::Gitlab(c) => Some(&c.label),
             Self::O365(c) => Some(&c.label),
@@ -809,10 +815,14 @@ struct ConnectorDescriptor {
     singleton: bool,
 }
 
+/// `singleton: false` -- a company may hold several ERPNext instances, each an instance URL with
+/// its own API key/secret pair. It was `true` until the erpnext-labelled change; see
+/// `crate::migration::relabel_singleton_erpnext_connectors` for what happens to an instance stored
+/// at the old two-segment IRI.
 const ERPNEXT: ConnectorDescriptor = ConnectorDescriptor {
     kind: "erpnext",
     type_name: "ErpNextConnector",
-    singleton: true,
+    singleton: false,
 };
 const PENNYLANE: ConnectorDescriptor = ConnectorDescriptor {
     kind: "pennylane",
@@ -1277,7 +1287,7 @@ const XSD_ANY_URI: &str = "http://www.w3.org/2001/XMLSchema#anyURI";
 /// silently change stored data". So an unnormalised `Option` reaching `connector_iri` addresses
 /// a *different subject*: `("forgejo", "acme", None)` writes at the singleton IRI no
 /// `get_forgejo_connector` ever reads and no `remove_connector` ever deletes, and
-/// `("erpnext", "acme", Some("x"))` does the mirror image. `write_connector` itself deliberately
+/// `("pennylane", "acme", Some("x"))` does the mirror image. `write_connector` itself deliberately
 /// does not normalise -- every typed `set_*_connector` already hands it the right shape -- so
 /// this is the generic route's own step, and both `get_declared_connector` and
 /// `set_declared_connector` must apply it identically or reads and writes address different
@@ -2302,7 +2312,7 @@ impl<'a> ConfigGraph<'a> {
     // `require_company`, `remove_subject_from_named_graph`, `write_type` or the
     // `hasConnector` link directly any more — that shape now lives in exactly one place.
 
-    /// Register or replace the ERPNext connector for a company.
+    /// Register or replace an ERPNext connector for a company (label-scoped).
     pub fn set_erpnext_connector(
         &self,
         company_slug: &str,
@@ -2311,8 +2321,9 @@ impl<'a> ConfigGraph<'a> {
         self.write_connector(
             company_slug,
             &ERPNEXT,
-            None,
+            Some(&config.label),
             &[
+                ("label", Some(config.label.as_str())),
                 ("companyName", Some(config.company_name.as_str())),
                 ("instanceUrl", Some(config.url.as_str())),
                 ("apiKey", Some(config.api_key.as_str())),
@@ -2374,15 +2385,16 @@ impl<'a> ConfigGraph<'a> {
         )
     }
 
-    /// Fetch the ERPNext connector for a company, or `None` if not configured.
+    /// Fetch a specific ERPNext connector by label, or `None` if not configured.
     pub fn get_erpnext_connector(
         &self,
         company_slug: &str,
+        label: &str,
     ) -> Result<Option<ErpNextConnectorConfig>> {
         let fields = self.fetch_connector(
             company_slug,
             &ERPNEXT,
-            None,
+            Some(label),
             &[
                 ("companyName", true),
                 ("instanceUrl", true),
@@ -2391,11 +2403,23 @@ impl<'a> ConfigGraph<'a> {
             ],
         )?;
         Ok(fields.map(|f| ErpNextConnectorConfig {
+            label: label.to_string(),
             company_name: f.get("companyName").cloned().unwrap_or_default(),
             url: f.get("instanceUrl").cloned().unwrap_or_default(),
             api_key: f.get("apiKey").cloned().unwrap_or_default(),
             api_secret: f.get("apiSecret").cloned().unwrap_or_default(),
         }))
+    }
+
+    /// List all ERPNext connectors for a company.
+    pub fn list_erpnext_connectors(
+        &self,
+        company_slug: &str,
+    ) -> Result<Vec<ErpNextConnectorConfig>> {
+        self.list_connector_labels(company_slug, &ERPNEXT)?
+            .into_iter()
+            .filter_map(|label| self.get_erpnext_connector(company_slug, &label).transpose())
+            .collect()
     }
 
     /// Fetch the Pennylane connector for a company, or `None` if not configured.
@@ -3503,7 +3527,7 @@ impl<'a> ConfigGraph<'a> {
     /// The `(kind, label)` of a connector in `company_slug` whose Target-KB link
     /// (`set_connector_target_kb`) names `kb_label`, if any -- checked across every one of the
     /// eleven connector kinds, singleton and label-scoped alike (contreforts-workspace#58 D9).
-    /// `label` is `None` for a singleton connector kind (e.g. `erpnext`), which has no label of
+    /// `label` is `None` for a singleton connector kind (e.g. `pennylane`), which has no label of
     /// its own; for a label-scoped kind, every currently-registered label of that kind is
     /// checked via [`Self::list_connector_labels`], so a connector this KB was never linked to at
     /// all is never mistaken for one that was.
@@ -4710,7 +4734,7 @@ impl<'a> ConfigGraph<'a> {
     /// Return all connectors registered for a company.
     pub fn list_connectors(&self, company_slug: &str) -> Result<Vec<ConnectorConfig>> {
         let mut out = Vec::new();
-        if let Some(c) = self.get_erpnext_connector(company_slug)? {
+        for c in self.list_erpnext_connectors(company_slug)? {
             out.push(ConnectorConfig::ErpNext(c));
         }
         if let Some(c) = self.get_pennylane_connector(company_slug)? {
@@ -4754,8 +4778,8 @@ impl<'a> ConfigGraph<'a> {
 
     /// Remove a specific connector (and the company's link to it).
     ///
-    /// For forge connectors (forgejo, gitlab), `label` must be provided.
-    /// For single-instance connectors (erpnext, pennylane), `label` is ignored.
+    /// For label-scoped connectors (every kind but pennylane), a missing `label` means
+    /// `"default"`. For the single-instance connector (pennylane), `label` is ignored.
     pub fn remove_connector(
         &self,
         company_slug: &str,

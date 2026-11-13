@@ -31,6 +31,7 @@ const TTL: &str = r#"
 
     erpnext:ErpNextConnectorShape a sh:NodeShape ;
         sh:targetClass erpnext:ErpNextConnector ;
+        sh:property [ sh:path erpnext:label ;       sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ] ;
         sh:property [ sh:path erpnext:companyName ; sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ] ;
         sh:property [ sh:path erpnext:instanceUrl ; sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ] ;
         sh:property [ sh:path erpnext:apiKey ;      sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ] ;
@@ -107,7 +108,7 @@ impl Fixture {
         self.graph().set_declared_connector(
             "acme",
             "erpnext",
-            None,
+            Some("main"),
             &patch(entries),
             &[],
             &erpnext_bindings(),
@@ -205,7 +206,10 @@ fn a_field_that_is_not_bound_may_change() {
     let fx = saved_erpnext();
     fx.erpnext(&[("companyName", Some("Acme Ltd"))])
         .expect("companyName is not a destination");
-    assert_eq!(fx.stored("erpnext", None)["companyName"], "Acme Ltd");
+    assert_eq!(
+        fx.stored("erpnext", Some("main"))["companyName"],
+        "Acme Ltd"
+    );
 }
 
 #[test]

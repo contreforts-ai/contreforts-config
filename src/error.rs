@@ -286,7 +286,7 @@ pub enum ConfigGraphError {
     /// `ConfigGraph::set_connector_target_kb`. Deleting the KB out from under a connector that
     /// still names it would leave that connector silently pointing at nothing, the next sync
     /// failing with no clue why. `connector_label_suffix` is empty for a singleton connector
-    /// kind (e.g. `erpnext`), which has no label of its own to name; for a label-scoped kind it
+    /// kind (e.g. `pennylane`), which has no label of its own to name; for a label-scoped kind it
     /// is `" (label '<label>')"`, built by
     /// [`ConfigGraphError::kb_delete_blocked_by_connector`].
     #[error(

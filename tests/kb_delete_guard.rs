@@ -31,7 +31,7 @@
 //!
 //! Coverage below deliberately spans **two** connector shapes, not one, to guard against a check
 //! that happens to work for whichever kind it was written against: `forgejo` (label-scoped,
-//! `Some("main")`) and `erpnext` (singleton, `label: None` -- a different code path through
+//! `Some("main")`) and `pennylane` (singleton, `label: None` -- a different code path through
 //! `namespaces::connector_iri`, `descriptor.singleton`). Picking two structurally different
 //! kinds, rather than two label-scoped kinds, is deliberately the harder case for a
 //! kind-specific check to accidentally still pass.
@@ -48,8 +48,8 @@
 //! because nothing today stops the delete. See the task report for the exact command and output.
 
 use contreforts_config::{
-    AgentConfig, CompanyConfig, ConfigGraph, ConfigStore, ErpNextConnectorConfig,
-    ForgejoConnectorConfig, KgInstanceConfig, KnowledgeBaseConfig,
+    AgentConfig, CompanyConfig, ConfigGraph, ConfigStore, ForgejoConnectorConfig, KgInstanceConfig,
+    KnowledgeBaseConfig, PennylaneConnectorConfig,
 };
 use contreforts_declaration::ConnectorDeclarations;
 
@@ -151,7 +151,7 @@ fn deleting_a_kb_still_targeted_by_a_label_scoped_connector_is_refused_and_names
     );
 }
 
-/// `erpnext` case: singleton connector (`label: None`), a structurally different code path
+/// `pennylane` case: singleton connector (`label: None`), a structurally different code path
 /// through `namespaces::connector_iri` than the label-scoped case above. Proves the guard is not
 /// specific to label-scoped connectors.
 #[test]
@@ -159,17 +159,15 @@ fn deleting_a_kb_still_targeted_by_a_singleton_connector_is_refused_and_names_th
     let (_dir, store) = store();
     let cg = ConfigGraph::new(&store, ConnectorDeclarations::none());
     setup_company_and_kb(&cg, "support");
-    cg.set_erpnext_connector(
+    cg.set_pennylane_connector(
         "acme",
-        &ErpNextConnectorConfig {
-            company_name: "Acme SAS".to_string(),
-            url: "https://acme.erpnext.com".to_string(),
-            api_key: "key".to_string(),
-            api_secret: "secret".to_string(),
+        &PennylaneConnectorConfig {
+            token: "token".to_string(),
+            base_url: None,
         },
     )
     .expect("connector registers cleanly");
-    cg.set_connector_target_kb("acme", "erpnext", None, "support")
+    cg.set_connector_target_kb("acme", "pennylane", None, "support")
         .expect("linking the singleton connector to the KB succeeds");
 
     let err = cg.remove_knowledge_base("acme", "support").expect_err(
@@ -179,8 +177,8 @@ fn deleting_a_kb_still_targeted_by_a_singleton_connector_is_refused_and_names_th
 
     let message = err.to_string();
     assert!(
-        message.contains("erpnext"),
-        "the refusal must name the offending connector's kind ('erpnext', its only identity \
+        message.contains("pennylane"),
+        "the refusal must name the offending connector's kind ('pennylane', its only identity \
          since it is a singleton), got: {message:?}"
     );
 
