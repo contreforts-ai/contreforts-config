@@ -42,7 +42,7 @@ contreforts-declaration = { path = "../contreforts-core/declaration" }
 parking_lot = "0.12"
 # Keeps the connectors' secrets encrypted (`src/secrets.rs`). The revision the Oxigraph fork uses, so
 # that the program has one copy of it.
-oxnative = { git = "https://github.com/ds-labs-org/oxnative", rev = "a4d555a77af9f11ef13c0bfb3a00c7b5dbb2cd6e", features = ["vault"] }
+oxnative = { git = "https://github.com/ds-labs-org/oxnative", rev = "3e33e719da0b0cbdd352c78035ff93f93d74d404", features = ["vault"] }
 zeroize = "1.8"
 # Says what `ConfigStore::open` imports or moves.
 tracing = { workspace = true }

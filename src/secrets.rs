@@ -440,6 +440,7 @@ fn open_vault(path: &Path, key: &Key) -> Result<(Db, ColumnFamily), ConfigStoreE
         VaultOptions {
             key: VaultKey::new(*key.0),
             vault_column_families: vec![SECRETS_CF],
+            authenticated_column_families: Vec::new(),
         },
     )
     .map_err(error)?;
