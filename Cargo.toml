@@ -42,7 +42,7 @@ contreforts-declaration = { path = "../contreforts-core/declaration" }
 parking_lot = "0.12"
 # Keeps the connectors' secrets encrypted (`src/secrets.rs`). The revision the Oxigraph fork uses, so
 # that the program has one copy of it.
-oxnative = { git = "https://github.com/ds-labs-org/oxnative", rev = "12edfc379aa822fe4b6a0434c1bb88a4fd8bb7d0", features = ["vault"] }
+oxnative = { git = "https://github.com/ds-labs-org/oxnative", rev = "a4d555a77af9f11ef13c0bfb3a00c7b5dbb2cd6e", features = ["vault"] }
 zeroize = "1.8"
 # Says what `ConfigStore::open` imports or moves.
 tracing = { workspace = true }
@@ -59,3 +59,5 @@ tempfile = "3"
 # struct field alone. Dev-only -- no production code in this crate serializes
 # to JSON itself.
 serde_json = { workspace = true }
+# To read what is logged (`tests/secret_logs.rs`).
+tracing-subscriber = "0.3"

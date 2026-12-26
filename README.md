@@ -24,10 +24,10 @@ builds this crate must have, all at the same revision:
 
 ```toml
 [patch.crates-io]
-oxigraph = { git = "https://github.com/contreforts-ai/oxigraph", rev = "232087d6" }
-oxrdf = { git = "https://github.com/contreforts-ai/oxigraph", rev = "232087d6" }
-oxttl = { git = "https://github.com/contreforts-ai/oxigraph", rev = "232087d6" }
-spargebra = { git = "https://github.com/contreforts-ai/oxigraph", rev = "232087d6" }
+oxigraph = { git = "https://github.com/contreforts-ai/oxigraph", rev = "2fb7107e" }
+oxrdf = { git = "https://github.com/contreforts-ai/oxigraph", rev = "2fb7107e" }
+oxttl = { git = "https://github.com/contreforts-ai/oxigraph", rev = "2fb7107e" }
+spargebra = { git = "https://github.com/contreforts-ai/oxigraph", rev = "2fb7107e" }
 ```
 
 It needs Rust 1.90, and no C++ toolchain.
