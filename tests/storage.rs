@@ -163,6 +163,102 @@ fn a_rocksdb_datadir_is_refused() {
     assert!(holds(&store, CONFIG_GRAPH, "moved"));
 }
 
+/// A truncated export fails to import; deleting it must not leave a datadir that opens empty.
+#[test]
+fn a_rocksdb_datadir_stays_refused_after_a_failed_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let export = dir.path().join("config_graph.ttl");
+    write(dir.path().join("CURRENT"), "MANIFEST-000004\n");
+    write(
+        export.clone(),
+        "<https://contreforts.test/subject> <https://",
+    );
+    refused(dir.path());
+    assert!(!dir.path().join("store").exists(), "nothing was created");
+    std::fs::remove_file(&export).unwrap();
+    assert!(refused(dir.path()).contains("RocksDB"));
+    write(export, &turtle("moved"));
+    let store = ConfigStore::open(dir.path()).unwrap();
+    assert!(holds(&store, CONFIG_GRAPH, "moved"));
+}
+
+/// An import cut off before its commit leaves `store/` without the mark.
+#[test]
+fn a_store_without_an_import_does_not_hide_a_rocksdb_store() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path().join("CURRENT"), "MANIFEST-000004\n");
+    drop(oxigraph::store::Store::open(dir.path().join("store")).unwrap());
+    assert!(refused(dir.path()).contains("RocksDB"));
+}
+
+/// What a dump that failed or is still running leaves.
+#[test]
+fn an_empty_export_of_a_rocksdb_store_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path().join("CURRENT"), "MANIFEST-000004\n");
+    write(dir.path().join("config_graph.ttl"), "");
+    let error = refused(dir.path());
+    assert!(error.contains("RocksDB"), "{error}");
+    // How to export without leaving such a file, and what the command leaves out.
+    assert!(error.contains("rename"), "{error}");
+    assert!(error.contains("ontologies/"), "{error}");
+}
+
+#[test]
+fn a_rocksdb_datadir_with_only_a_backup_of_the_export_is_imported() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path().join("CURRENT"), "MANIFEST-000004\n");
+    write(dir.path().join("config_graph.ttl.bak.1"), &turtle("saved"));
+    let store = ConfigStore::open(dir.path()).unwrap();
+    assert!(holds(&store, CONFIG_GRAPH, "saved"));
+}
+
+/// The message says to remove one of the two instances: in the file, as nothing was imported.
+#[test]
+fn a_refused_relabel_imports_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config_graph.ttl");
+    let instance = |label: &str| {
+        format!(
+            "<https://contreforts.ds-labs.org/data/connector/erpnext/acme{label}> \
+             a <{CORE}ErpNextConnector> .\n"
+        )
+    };
+    write(file.clone(), &(instance("") + &instance("/default")));
+    refused_as_taken(dir.path());
+    refused_as_taken(dir.path());
+    write(file, &(instance("") + &turtle("edited")));
+    let store = ConfigStore::open(dir.path()).unwrap();
+    assert!(holds(&store, CONFIG_GRAPH, "edited"));
+}
+
+fn refused_as_taken(dir: &Path) {
+    assert!(matches!(
+        ConfigStore::open(dir),
+        Err(contreforts_config::ConfigStoreError::LegacyErpNextLabelTaken { .. })
+    ));
+}
+
+/// Only an `ImportedOntology` record names a file, and never one outside `ontologies/`.
+#[test]
+fn only_the_files_of_imported_ontologies_are_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let prefix = contreforts_config::IMPORTED_ONTOLOGY_GRAPH_PREFIX;
+    let config = format!(
+        "<https://contreforts.test/kb> a <{CORE}KnowledgeBase> ; <{CORE}graphIri> \"{ONTOLOGY}\" .\n\
+         <https://contreforts.test/ont> a <{CORE}ImportedOntology> ; <{CORE}graphIri> \"{prefix}../outside\" .\n"
+    );
+    write(dir.path().join("config_graph.ttl"), &config);
+    write(
+        dir.path().join("ontologies/my-ontology.ttl"),
+        &turtle("concept"),
+    );
+    write(dir.path().join("outside.ttl"), &turtle("outside"));
+    let store = ConfigStore::open(dir.path()).unwrap();
+    assert!(!holds(&store, ONTOLOGY, "concept"));
+    assert!(!holds(&store, &format!("{prefix}../outside"), "outside"));
+}
+
 /// The declarations are those of the running binary, never of an earlier one.
 #[test]
 fn the_product_graph_does_not_outlive_the_process() {
@@ -217,4 +313,18 @@ fn a_connector_being_saved_is_never_seen_half_written() {
             "reads that found it half written"
         );
     });
+}
+
+/// Exported so that a caller taking raw writes can refuse this graph: without the mark, the next
+/// start imports the Turtle files again.
+#[test]
+fn the_graph_of_the_import_mark_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigStore::open(dir.path()).unwrap();
+    let graph = node(contreforts_config::IMPORT_MARK_GRAPH);
+    assert_eq!(
+        graph.as_str(),
+        "https://contreforts.ds-labs.org/data/graph/config-store"
+    );
+    assert_eq!(store.named_graph_len(&graph).unwrap(), 1);
 }
