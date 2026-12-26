@@ -43,7 +43,7 @@ pub use config_graph::{
     CisoAssistantConnectorConfig, CompanyConfig, ConfigGraph, ConnectorConfig,
     ErpNextConnectorConfig, ForgejoConnectorConfig, GitlabConnectorConfig, ImportedOntologyConfig,
     KgInstanceConfig, KnowledgeBaseConfig, MatrixConnectorConfig, O365ConnectorAuth,
-    O365ConnectorConfig, OntologyFormat, PennylaneConnectorConfig, SmtpConnectorConfig,
+    O365ConnectorConfig, OntologyFormat, PennylaneConnectorConfig, Scope, SmtpConnectorConfig,
     SmtpTlsMode, SparqlTemplateConfig, StalwartConnectorConfig, TextMirrorConnectorConfig,
     VectorStoreColumnType, VectorStoreConnectorConfig, VectorStoreKind, VisioConnectorConfig,
     all_connector_kinds, imported_ontology_graph_iri, register_connector_kind,
@@ -461,7 +461,8 @@ impl ConfigStore {
         Ok(this)
     }
 
-    /// Borrow the underlying Oxigraph store.
+    /// Borrow the underlying Oxigraph store. What is written through it is sure to be on disk only
+    /// after its `flush`; the methods of this crate that write do it themselves.
     pub fn inner(&self) -> &Store {
         &self.store
     }

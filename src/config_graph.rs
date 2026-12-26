@@ -802,6 +802,53 @@ impl ConnectorConfig {
 // pick a different predicate set per variant — already lives; duplicating it into a second,
 // parallel static table would not remove any of the duplication this issue exists to remove.
 
+/// What a connector's configuration belongs to: one company, or the installation as a whole (a
+/// setting of the host itself, which no company owns). A `&str` is the slug of a company.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope<'a> {
+    Company(&'a str),
+    Installation,
+}
+
+impl<'a> From<&'a str> for Scope<'a> {
+    fn from(slug: &'a str) -> Self {
+        Self::Company(slug)
+    }
+}
+
+impl<'a> From<&'a String> for Scope<'a> {
+    fn from(slug: &'a String) -> Self {
+        Self::Company(slug)
+    }
+}
+
+impl Scope<'_> {
+    /// The node its connectors hang from.
+    fn owner_iri(self) -> String {
+        match self {
+            Self::Company(slug) => namespaces::company_iri(slug),
+            Self::Installation => format!("{}installation", namespaces::DATA_NS),
+        }
+    }
+
+    fn connector_iri(self, kind: &str, label: Option<&str>) -> String {
+        match self {
+            Self::Company(slug) => namespaces::connector_iri(kind, slug, label),
+            Self::Installation => {
+                let base = format!(
+                    "{}/connector/{}",
+                    self.owner_iri(),
+                    urlencoding::encode(kind)
+                );
+                match label {
+                    Some(label) => format!("{base}/{}", urlencoding::encode(label)),
+                    None => base,
+                }
+            }
+        }
+    }
+}
+
 /// Static shape of one connector kind, shared by the write and read paths so the class name
 /// and IRI `kind` cannot drift between `set_*`, `get_*` and `list_*` for the same connector.
 struct ConnectorDescriptor {
@@ -1385,18 +1432,19 @@ impl<'a> ConfigGraph<'a> {
     /// label-scoped IRI shape; `fields` is `(predicate, value)` — `None` values are skipped
     /// entirely, so an absent optional field stays absent rather than becoming an
     /// empty-string literal.
-    fn write_connector(
+    fn write_connector<'s>(
         &self,
-        company_slug: &str,
+        scope: impl Into<Scope<'s>>,
         descriptor: &ConnectorDescriptor,
         label: Option<&str>,
         fields: &[(&str, Option<&str>)],
     ) -> Result<()> {
-        self.require_company(company_slug)?;
+        let scope = scope.into();
+        self.require_scope(scope)?;
 
-        let conn_iri = namespaces::connector_iri(descriptor.kind, company_slug, label);
+        let conn_iri = scope.connector_iri(descriptor.kind, label);
         let conn_node = self.node(&conn_iri)?;
-        let company_node = self.node(&namespaces::company_iri(company_slug))?;
+        let owner_node = self.node(&scope.owner_iri())?;
         let ns = self.connector_namespace(descriptor);
         let type_iri = ns.class_iri(descriptor);
 
@@ -1556,7 +1604,7 @@ impl<'a> ConfigGraph<'a> {
             change.insert.push(triple);
         }
         change.insert.push(self.triple(
-            &company_node,
+            &owner_node,
             &format!("{CORE_NS}hasConnector"),
             Term::NamedNode(conn_node),
         )?);
@@ -1598,14 +1646,15 @@ impl<'a> ConfigGraph<'a> {
     /// `(predicate, required)`; required predicates sit in the main graph pattern (missing
     /// one means no match at all, mirroring every hand-written `get_*` query this replaces),
     /// optional ones are each wrapped in their own `OPTIONAL { }`.
-    fn fetch_connector(
+    fn fetch_connector<'s>(
         &self,
-        company_slug: &str,
+        scope: impl Into<Scope<'s>>,
         descriptor: &ConnectorDescriptor,
         label: Option<&str>,
         fields: &[(&str, bool)],
     ) -> Result<Option<BTreeMap<String, String>>> {
-        let conn_iri = namespaces::connector_iri(descriptor.kind, company_slug, label);
+        let scope = scope.into();
+        let conn_iri = scope.connector_iri(descriptor.kind, label);
         let ns = self.connector_namespace(descriptor);
         let type_iri = ns.class_iri(descriptor);
 
@@ -1649,12 +1698,13 @@ impl<'a> ConfigGraph<'a> {
     /// Labels of every connector of one type registered for a company, via the same
     /// `<company> hasConnector ?conn . ?conn a <Type> ; label ?label` pattern every
     /// label-scoped `list_*` used to spell out individually.
-    fn list_connector_labels(
+    fn list_connector_labels<'s>(
         &self,
-        company_slug: &str,
+        scope: impl Into<Scope<'s>>,
         descriptor: &ConnectorDescriptor,
     ) -> Result<Vec<String>> {
-        let company_iri = namespaces::company_iri(company_slug);
+        let scope = scope.into();
+        let owner_iri = scope.owner_iri();
         let ns = self.connector_namespace(descriptor);
         let type_iri = ns.class_iri(descriptor);
         let label_iri = ns.field_iri("label")?;
@@ -1663,7 +1713,7 @@ impl<'a> ConfigGraph<'a> {
         let sparql = format!(
             "SELECT ?label WHERE {{ \
              GRAPH <{CONFIG_GRAPH}> {{ \
-               <{company_iri}> <{CORE_NS}hasConnector> ?conn . \
+               <{owner_iri}> <{CORE_NS}hasConnector> ?conn . \
                ?conn a <{type_iri}> ; <{label_iri}> ?label \
              }} }}"
         );
@@ -1679,23 +1729,22 @@ impl<'a> ConfigGraph<'a> {
     /// unsorted. For a singleton kind, `["default"]` when it is configured and `[]` otherwise
     /// (singletons carry no label). Errors like [`Self::get_declared_connector`] for an unknown
     /// or undeclared kind.
-    pub fn list_declared_connector_labels(
+    pub fn list_declared_connector_labels<'s>(
         &self,
-        company_slug: &str,
+        scope: impl Into<Scope<'s>>,
         kind: &str,
     ) -> Result<Vec<String>> {
+        let scope = scope.into();
         let (descriptor, _) = self.resolve_declared_connector(kind)?;
         if descriptor.singleton {
-            let configured = self
-                .get_declared_connector(company_slug, kind, None)?
-                .is_some();
+            let configured = self.get_declared_connector(scope, kind, None)?.is_some();
             return Ok(if configured {
                 vec!["default".to_string()]
             } else {
                 Vec::new()
             });
         }
-        self.list_connector_labels(company_slug, descriptor)
+        self.list_connector_labels(scope, descriptor)
     }
 
     // ── Generic declared-vocabulary connector read/write ─────────────────────
@@ -1800,13 +1849,14 @@ impl<'a> ConfigGraph<'a> {
     /// `normalised_connector_label`. `require_company` runs first -- `fetch_connector` alone does
     /// not check it, so an unregistered company would otherwise be `Ok(None)`, indistinguishable
     /// from "company exists, connector not configured", and W7 serves both from one route.
-    pub fn get_declared_connector(
+    pub fn get_declared_connector<'s>(
         &self,
-        company_slug: &str,
+        scope: impl Into<Scope<'s>>,
         kind: &str,
         label: Option<&str>,
     ) -> Result<Option<BTreeMap<String, String>>> {
-        self.require_company(company_slug)?;
+        let scope = scope.into();
+        self.require_scope(scope)?;
         let (descriptor, iris) = self.resolve_declared_connector(kind)?;
         let normalised = normalised_connector_label(descriptor, label);
 
@@ -1814,7 +1864,7 @@ impl<'a> ConfigGraph<'a> {
             .into_iter()
             .map(|name| (name, false))
             .collect();
-        self.fetch_connector(company_slug, descriptor, normalised.as_deref(), &fields)
+        self.fetch_connector(scope, descriptor, normalised.as_deref(), &fields)
     }
 
     /// Apply a patch to one connector, keyed by declared local name.
@@ -1924,16 +1974,17 @@ impl<'a> ConfigGraph<'a> {
     ///
     /// See the section comment above this method for what it deliberately does not solve
     /// (atomicity, D5's widened guard input, read-side requiredness).
-    pub fn set_declared_connector(
+    pub fn set_declared_connector<'s>(
         &self,
-        company_slug: &str,
+        scope: impl Into<Scope<'s>>,
         kind: &str,
         label: Option<&str>,
         patch: &BTreeMap<String, Option<String>>,
         variants: &[VariantRule],
         secret_bindings: &[SecretBinding],
     ) -> Result<()> {
-        self.require_company(company_slug)?;
+        let scope = scope.into();
+        self.require_scope(scope)?;
         let (descriptor, iris) = self.resolve_declared_connector(kind)?;
         let normalised = normalised_connector_label(descriptor, label);
 
@@ -1980,12 +2031,8 @@ impl<'a> ConfigGraph<'a> {
 
         let names = Self::declared_field_names(iris);
         let read_fields: Vec<(&str, bool)> = names.iter().map(|name| (*name, false)).collect();
-        let stored = self.fetch_connector(
-            company_slug,
-            descriptor,
-            normalised.as_deref(),
-            &read_fields,
-        )?;
+        let stored =
+            self.fetch_connector(scope, descriptor, normalised.as_deref(), &read_fields)?;
         // Against the read the merge starts from, so the check and the write see one state.
         if let Some(stored) = &stored {
             refuse_secret_destination_change(stored, patch, secret_bindings)?;
@@ -2086,7 +2133,7 @@ impl<'a> ConfigGraph<'a> {
             .iter()
             .map(|name| (*name, merged.get(*name).map(String::as_str)))
             .collect();
-        self.write_connector(company_slug, descriptor, normalised.as_deref(), &pairs)
+        self.write_connector(scope, descriptor, normalised.as_deref(), &pairs)
     }
 
     // ── Company CRUD ──────────────────────────────────────────────────────────
@@ -4718,12 +4765,13 @@ impl<'a> ConfigGraph<'a> {
     ///
     /// For label-scoped connectors (every kind but pennylane), a missing `label` means
     /// `"default"`. For the single-instance connector (pennylane), `label` is ignored.
-    pub fn remove_connector(
+    pub fn remove_connector<'s>(
         &self,
-        company_slug: &str,
+        scope: impl Into<Scope<'s>>,
         connector_type: &str,
         label: Option<&str>,
     ) -> Result<()> {
+        let scope = scope.into();
         // Was 11 near-identical match arms, one per connector kind, each differing only in
         // the literal kind string passed straight back into `connector_iri`. The kind names
         // and their singleton/labelled shape now live in exactly one place —
@@ -4738,23 +4786,19 @@ impl<'a> ConfigGraph<'a> {
                 ))
             })?;
         let conn_iri = if descriptor.singleton {
-            namespaces::connector_iri(descriptor.kind, company_slug, None)
+            scope.connector_iri(descriptor.kind, None)
         } else {
-            namespaces::connector_iri(
-                descriptor.kind,
-                company_slug,
-                Some(label.unwrap_or("default")),
-            )
+            scope.connector_iri(descriptor.kind, Some(label.unwrap_or("default")))
         };
 
         let conn_node = self.node(&conn_iri)?;
-        let company_node = self.node(&namespaces::company_iri(company_slug))?;
+        let owner_node = self.node(&scope.owner_iri())?;
         let has_connector_pred = self.node(&format!("{CORE_NS}hasConnector"))?;
 
         let mut change = self.replacing(&conn_node)?;
 
         change.remove.push(Quad::new(
-            company_node,
+            owner_node,
             has_connector_pred,
             conn_node,
             self.graph.clone(),
@@ -4873,6 +4917,13 @@ impl<'a> ConfigGraph<'a> {
     }
 
     // ── helpers ───────────────────────────────────────────────────────────────
+
+    fn require_scope(&self, scope: Scope) -> Result<()> {
+        match scope {
+            Scope::Company(slug) => self.require_company(slug),
+            Scope::Installation => Ok(()),
+        }
+    }
 
     fn require_company(&self, slug: &str) -> Result<()> {
         if self.get_company(slug)?.is_none() {
