@@ -1448,6 +1448,13 @@ impl<'a> ConfigGraph<'a> {
         let owner_node = self.node(&scope.owner_iri())?;
         let ns = self.connector_namespace(descriptor);
         let type_iri = ns.class_iri(descriptor);
+        if matches!(ns, ConnectorNamespace::Declared(_)) && !self.store.knows_secrets_of(&type_iri)
+        {
+            return Err(ConfigGraphError::ConnectorValidation(format!(
+                "the declaration of <{type_iri}> was not given to ConfigStore::open_with_secrets: \
+                 its secrets, if any, would be stored in clear"
+            )));
+        }
 
         // Resolved once -- `(predicate IRI, value, declared sh:datatype IRI)` for every field
         // actually present, `None`s already dropped -- and read by both the validation step
@@ -1681,6 +1688,7 @@ impl<'a> ConfigGraph<'a> {
              }} }}"
         );
 
+        let _reading = self.store.lock_reads();
         let rows = self.store.select(&sparql)?;
         match rows.first() {
             None => Ok(None),
@@ -1688,6 +1696,7 @@ impl<'a> ConfigGraph<'a> {
                 let mut values = BTreeMap::new();
                 for (predicate, _) in fields {
                     if let Some(v) = col(row, predicate) {
+                        let v = self.store.reveal(&conn_iri, &ns.field_iri(predicate)?, v)?;
                         values.insert((*predicate).to_string(), v);
                     }
                 }

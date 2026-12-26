@@ -48,14 +48,41 @@ The writing methods of one store take turns. Writes through `ConfigStore::inner(
 
 ### Secrets
 
-Secrets are stored in clear: protect the datadir, its backups and its exports as you would the
-secrets. A backup and an export hold only the current ones. The files of the live store can keep a
-replaced or removed secret for as long as the store lives. To get rid of them:
+`ConfigStore::open` stores secrets in clear: protect the datadir, its backups and its exports as you
+would the secrets.
+
+`ConfigStore::open_with_secrets(path, key_file, declarations)` encrypts them, in `<datadir>/secrets`.
+The graph then only says where each one is, and so do SPARQL queries and exports; the connectors'
+getters return the secrets as before.
+
+- **The key** is a file of exactly 32 random bytes, which only the program can read:
+
+  ```sh
+  (umask 077; head -c 32 /dev/urandom > config-store.key)
+  ```
+
+  Keep a copy of it, away from the datadir and its backups. Without it the secrets are lost, and
+  with it anyone who has the datadir can read them.
+- **`declarations`** is the connectors' SHACL Turtle. The fields it marks `contreforts:secret true`
+  are encrypted; one that it doesn't mark is stored in clear. For a kind without a declaration,
+  those of the kinds this crate knows are. A connector whose declaration is not in this Turtle is
+  refused.
+- **Turning it on** encrypts, at the first start, the secrets that the store holds in clear, or that
+  it imports from Turtle files. The old files, backups and exports still hold them: follow the steps
+  below. There is no turning it off, nor going back to an earlier version of this crate: `open`
+  refuses the datadir.
+- **`store` and `secrets` belong together.** A start with two that don't match is refused if a
+  secret is missing, and deletes the secrets that `store` doesn't use otherwise.
+- Writes through `ConfigStore::inner()` are not encrypted until the next start.
+
+Encrypted or not, a backup holds only the current secrets, while the files of the live store can keep
+a replaced or removed one for as long as the store lives. To get rid of them:
 
 1. stop whatever writes to the configuration;
 2. have the program call `ConfigStore::backup("<backup>")`;
 3. stop the program;
-4. delete the directory `<datadir>/store` and move `<backup>/store` to `<datadir>/store`;
+4. delete the directory `<datadir>/store`, and `<datadir>/secrets` if there is one, and move those of
+   `<backup>` there;
 5. start the program.
 
 This deletes the old files; it does not overwrite the disk blocks they used. Older backups and
