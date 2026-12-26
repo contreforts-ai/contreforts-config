@@ -2,12 +2,13 @@
 //! five earlier versions of itself (`.bak.1` the newest). They are imported once, by
 //! [`crate::ConfigStore::open`], and never written.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use contreforts_core::namespaces::{CONFIG_GRAPH, CORE_NS};
+use contreforts_core::namespaces::{CONFIG_GRAPH, CORE_NS, RDF};
 use oxigraph::io::{RdfFormat, RdfParser};
-use oxigraph::model::{GraphName, NamedNode, Quad, Term};
+use oxigraph::model::{GraphName, NamedNode, NamedOrBlankNode, Quad, Term};
 
 use crate::{ConfigStoreError, IMPORTED_ONTOLOGY_GRAPH_PREFIX};
 
@@ -24,10 +25,18 @@ fn backup_path(path: &Path, generation: usize) -> PathBuf {
 pub(crate) fn read_turtle_files(dir: &Path) -> Result<Vec<Quad>, ConfigStoreError> {
     let config_graph = NamedNode::new(CONFIG_GRAPH).expect("CONFIG_GRAPH is a valid IRI");
     let mut quads = read_graph(&dir.join("config_graph.ttl"), &config_graph)?;
+    let rdf_type = format!("{RDF}type");
+    let imported = format!("{CORE_NS}ImportedOntology");
+    let records: HashSet<&NamedOrBlankNode> = quads
+        .iter()
+        .filter(|q| q.predicate.as_str() == rdf_type)
+        .filter(|q| matches!(&q.object, Term::NamedNode(n) if n.as_str() == imported))
+        .map(|q| &q.subject)
+        .collect();
     let graph_iri = format!("{CORE_NS}graphIri");
     let ontologies: Vec<String> = quads
         .iter()
-        .filter(|q| q.predicate.as_str() == graph_iri)
+        .filter(|q| q.predicate.as_str() == graph_iri && records.contains(&q.subject))
         .filter_map(|q| match &q.object {
             Term::Literal(l) => Some(l.value().to_string()),
             Term::NamedNode(n) => Some(n.as_str().to_string()),
@@ -35,8 +44,12 @@ pub(crate) fn read_turtle_files(dir: &Path) -> Result<Vec<Quad>, ConfigStoreErro
         })
         .collect();
     for iri in ontologies {
-        // The label is percent-encoded, so it holds no `/` and is a file name.
-        let Some(label) = iri.strip_prefix(IMPORTED_ONTOLOGY_GRAPH_PREFIX) else {
+        // The label is percent-encoded, so it holds no `/` and is a file name. Dots are left as
+        // they are, but without a `/` they lead nowhere.
+        let Some(label) = iri
+            .strip_prefix(IMPORTED_ONTOLOGY_GRAPH_PREFIX)
+            .filter(|label| !label.contains('/'))
+        else {
             continue;
         };
         let path = dir.join("ontologies").join(format!("{label}.ttl"));

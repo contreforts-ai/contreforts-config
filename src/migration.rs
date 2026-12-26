@@ -31,7 +31,8 @@ const DEFAULT_LABEL: &str = "default";
 /// is logged.
 ///
 /// Idempotent: a graph with nothing at a two-segment ERPNext IRI is left untouched. Called by
-/// [`ConfigStore::open`] after loading, so every process start applies it.
+/// [`ConfigStore::open`], so every process start applies it, and on the Turtle files of an earlier
+/// version before they are imported.
 ///
 /// # Errors
 ///
@@ -40,6 +41,7 @@ const DEFAULT_LABEL: &str = "default";
 pub fn relabel_singleton_erpnext_connectors(
     config_store: &ConfigStore,
 ) -> Result<usize, ConfigStoreError> {
+    let _writing = config_store.lock_writes();
     let store = config_store.inner();
     let graph = NamedNode::new(CONFIG_GRAPH).expect("CONFIG_GRAPH is a valid IRI");
     let prefix = format!("{DATA_NS}connector/erpnext/");

@@ -61,11 +61,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use contreforts_core::namespaces::{CONFIG_GRAPH, CORE_NS, DATA_NS};
+use contreforts_core::namespaces::{CONFIG_GRAPH, CORE_NS};
 use oxigraph::io::{RdfFormat, RdfParseError, RdfParser};
 use oxigraph::model::{GraphName, Literal, NamedNode, Quad, Term};
 use oxigraph::sparql::{QueryResults, QuerySolution, SparqlEvaluator};
 use oxigraph::store::{LoaderError, SerializerError, StorageError, Store};
+use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 
 /// The config store's location under the per-user OS data directory.
 ///
@@ -146,6 +147,11 @@ pub const PRODUCT_GRAPH: &str = "https://contreforts.ds-labs.org/data/graph/prod
 /// [`PRODUCT_GRAPH`] or [`contreforts_core::namespaces::CONFIG_GRAPH`].
 pub const IMPORTED_ONTOLOGY_GRAPH_PREFIX: &str =
     "https://contreforts.ds-labs.org/data/graph/ontology/";
+
+/// The graph holding the mark that the Turtle files of an earlier version were imported. It is the
+/// store's own: whoever takes raw writes must refuse it, as without the mark the next
+/// [`ConfigStore::open`] imports those files again.
+pub const IMPORT_MARK_GRAPH: &str = "https://contreforts.ds-labs.org/data/graph/config-store";
 
 /// Env var used to override the config store's datadir, mirroring
 /// `contreforts-core::GraphConfig`'s `GRAPH_STORE_PATH` but with its own name
@@ -333,9 +339,11 @@ pub enum ConfigStoreError {
     /// [`ConfigStore::open`] found a RocksDB store in the datadir and nothing newer. Opened as if
     /// it were new, it would look like an empty configuration.
     #[error(
-        "{path} holds a RocksDB store, which this version cannot read: export it with \
-         `oxigraph dump --location {path} --graph {CONFIG_GRAPH} --file {path}/config_graph.ttl`, \
-         or use another datadir"
+        "{path} holds a RocksDB store, which this version cannot read, and no configuration was \
+         found to import. Export it with `oxigraph dump --location {path} --graph {CONFIG_GRAPH} \
+         --format ttl --file {path}/config_graph.ttl.tmp`, then rename that file to \
+         config_graph.ttl, or use another datadir. This leaves out imported ontologies: before \
+         renaming, dump each one's graph the same way to {path}/ontologies/<label>.ttl"
     )]
     RocksDbDatadir { path: PathBuf },
 
@@ -348,7 +356,8 @@ pub enum ConfigStoreError {
     #[error(
         "ERPNext is a labelled connector kind now: the instance stored at <{legacy}> would move \
          to <{target}>, which already holds an instance -- refusing to merge the two; remove \
-         one of them from the config graph and start again"
+         one of them from the config graph (from config_graph.ttl if it was not imported yet) \
+         and start again"
     )]
     LegacyErpNextLabelTaken { legacy: String, target: String },
 
@@ -381,11 +390,11 @@ fn product_graph() -> NamedNode {
     NamedNode::new(PRODUCT_GRAPH).expect("PRODUCT_GRAPH is a valid IRI")
 }
 
-/// In a graph of its own: the Turtle files of an earlier version, if there were any, have been
+/// In [`IMPORT_MARK_GRAPH`]: the Turtle files of an earlier version, if there were any, have been
 /// imported. Without it a configuration emptied since would be filled again from them.
 fn imported_mark() -> Quad {
     let node = |iri: String| NamedNode::new(iri).expect("a constant IRI is valid");
-    let graph = node(format!("{DATA_NS}graph/config-store"));
+    let graph = node(IMPORT_MARK_GRAPH.to_string());
     Quad::new(
         graph.clone(),
         node(format!("{CORE_NS}turtleFilesImported")),
@@ -402,6 +411,8 @@ pub struct ConfigStore {
     store: Arc<Store>,
     /// The datadir this store was opened at, always `Some`.
     path: Option<PathBuf>,
+    /// See [`Self::lock_writes`].
+    writing: Arc<ReentrantMutex<()>>,
 }
 
 impl ConfigStore {
@@ -415,14 +426,16 @@ impl ConfigStore {
     ///
     /// The first time, the Turtle files an earlier version kept in `path` are imported, in one
     /// transaction with the mark that they were; they are left as they are. A datadir older still,
-    /// which holds a RocksDB store, is refused ([`ConfigStoreError::RocksDbDatadir`]).
+    /// which holds a RocksDB store and from which no configuration is read, is refused
+    /// ([`ConfigStoreError::RocksDbDatadir`]).
     ///
     /// [`PRODUCT_GRAPH`] starts empty until a caller reloads it from the binary's own compiled-in
     /// Turtle ([`Self::reload_product_graph`]).
     ///
-    /// Then moves an ERPNext instance stored at the old singleton IRI to the label `default`
+    /// An ERPNext instance stored at the old singleton IRI moves to the label `default`
     /// ([`migration::relabel_singleton_erpnext_connectors`]), refusing with
-    /// [`ConfigStoreError::LegacyErpNextLabelTaken`] when that label is already taken.
+    /// [`ConfigStoreError::LegacyErpNextLabelTaken`] when that label is already taken. An import
+    /// that is refused is not committed, so the files can be edited.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ConfigStoreError> {
         let path = path.as_ref();
         let unusable = |source| ConfigStoreError::Open {
@@ -431,25 +444,20 @@ impl ConfigStore {
         };
         std::fs::create_dir_all(path).map_err(unusable)?;
         let directory = path.join("store");
-        let old_rocksdb = path.join("CURRENT").exists();
-        if old_rocksdb && !directory.exists() && !path.join("config_graph.ttl").exists() {
-            return Err(ConfigStoreError::RocksDbDatadir {
-                path: path.to_path_buf(),
-            });
-        }
+        // Read before the store is created, so that a refusal leaves the datadir as it was.
+        let import = (!directory.exists())
+            .then(|| Self::read_import(path))
+            .transpose()?;
         let store = Store::open(&directory).map_err(|e| unusable(std::io::Error::other(e)))?;
-        let this = Self {
-            store: Arc::new(store),
-            path: Some(path.to_path_buf()),
-        };
+        let this = Self::over(store, path);
 
-        let imported = imported_mark();
-        if !this.store.contains(&imported)? {
-            let mut insert = persistence::read_turtle_files(path)?;
-            if !insert.is_empty() {
-                tracing::info!(path = %path.display(), triples = insert.len(), "config store: importing the Turtle files of an earlier version");
-            }
-            insert.push(imported);
+        let mark = imported_mark();
+        if !this.store.contains(&mark)? {
+            let mut insert = match import {
+                Some(quads) => quads,
+                None => Self::read_import(path)?,
+            };
+            insert.push(mark);
             this.apply(Change {
                 insert,
                 ..Change::default()
@@ -461,15 +469,59 @@ impl ConfigStore {
         Ok(this)
     }
 
+    fn over(store: Store, path: &Path) -> Self {
+        Self {
+            store: Arc::new(store),
+            path: Some(path.to_path_buf()),
+            writing: Arc::default(),
+        }
+    }
+
+    /// What the Turtle files in the datadir `path` give the store, ERPNext instances relabelled.
+    fn read_import(path: &Path) -> Result<Vec<Quad>, ConfigStoreError> {
+        let quads = persistence::read_turtle_files(path)?;
+        if quads.is_empty() {
+            // RocksDB's own file: opened as new, its configuration would look empty.
+            if path.join("CURRENT").exists() {
+                return Err(ConfigStoreError::RocksDbDatadir {
+                    path: path.to_path_buf(),
+                });
+            }
+            return Ok(quads);
+        }
+        tracing::info!(path = %path.display(), triples = quads.len(), "config store: importing the Turtle files of an earlier version");
+        // Relabelled in memory: a refusal must come before anything is committed.
+        let staging = Self::over(Store::new()?, path);
+        staging.apply(Change {
+            insert: quads,
+            ..Change::default()
+        })?;
+        migration::relabel_singleton_erpnext_connectors(&staging)?;
+        Ok(staging.store.iter().collect::<Result<_, _>>()?)
+    }
+
+    /// Keeps the other writers of this store out, those of its clones included. oxnative does not
+    /// detect conflicting transactions, so every method that writes holds this from its first read
+    /// to its commit. Reentrant, as such methods call each other.
+    pub(crate) fn lock_writes(&self) -> ReentrantMutexGuard<'_, ()> {
+        self.writing.lock()
+    }
+
     /// Borrow the underlying Oxigraph store. What is written through it is sure to be on disk only
-    /// after its `flush`; the methods of this crate that write do it themselves.
+    /// after its `flush`; the methods of this crate that write do it themselves. Writes through it
+    /// also go around the lock those methods share, and can interleave with them.
     pub fn inner(&self) -> &Store {
         &self.store
     }
 
     /// Makes `change` as a whole, or not at all, and returns once it is safely on disk. A reader
     /// sees the store before it or after it.
+    ///
+    /// An error does not say that nothing changed. If the flush fails, the change is already
+    /// committed: readers see it until the program stops, and it may be gone after that. A commit
+    /// that fails part way can also show only after a restart.
     pub(crate) fn apply(&self, change: Change) -> Result<(), ConfigStoreError> {
+        let _writing = self.lock_writes();
         let mut transaction = self.store.start_transaction()?;
         for graph in &change.clear {
             transaction.clear_graph(graph)?;
@@ -484,17 +536,46 @@ impl ConfigStore {
         Ok(self.store.flush()?)
     }
 
-    /// Copies the store, as it is now, to the new datadir `path`, which [`Self::open`] can then
+    /// Copies what the store holds now to the new datadir `path`, which [`Self::open`] can then
     /// open. It works while the store is in use, and refuses a `path` that already holds one.
     ///
-    /// The copy holds the connectors' secrets, in clear, as the store does.
+    /// The copy holds the connectors' secrets, in clear, as the store does, but none that were
+    /// replaced or removed. The files of the live store can keep those for as long as it lives. To
+    /// get rid of them: take a backup once nothing writes any more, stop the program, delete
+    /// `<datadir>/store` and move the backup's `store` directory there.
     pub fn backup(&self, path: impl AsRef<Path>) -> Result<(), ConfigStoreError> {
         let path = path.as_ref();
-        std::fs::create_dir_all(path).map_err(|source| ConfigStoreError::Open {
+        let unusable = |path: &Path, source| ConfigStoreError::Open {
             path: path.to_path_buf(),
             source,
-        })?;
-        Ok(self.store.backup(path.join("store"))?)
+        };
+        std::fs::create_dir_all(path).map_err(|e| unusable(path, e))?;
+        let directory = path.join("store");
+        if directory.exists() {
+            let taken = std::io::ErrorKind::AlreadyExists.into();
+            return Err(unusable(&directory, taken));
+        }
+        // Written beside, then renamed: a copy that is cut off is not taken for a backup.
+        let partial = path.join("store.partial");
+        std::fs::create_dir(&partial).map_err(|e| unusable(&partial, e))?;
+        if let Err(error) = self.copy_into(&partial) {
+            let _ = std::fs::remove_dir_all(&partial);
+            return Err(error);
+        }
+        std::fs::rename(&partial, &directory).map_err(|e| unusable(&directory, e))
+    }
+
+    /// Writes the current quads to a new store at `directory`. Not a copy of the files, which can
+    /// still hold replaced and removed secrets.
+    fn copy_into(&self, directory: &Path) -> Result<(), ConfigStoreError> {
+        let copy = Store::open(directory)?;
+        let mut transaction = copy.start_transaction()?;
+        // One iterator reads one state of the store.
+        for quad in self.store.iter() {
+            transaction.insert(&quad?);
+        }
+        transaction.commit()?;
+        Ok(copy.flush()?)
     }
 
     /// Writes [`CONFIG_GRAPH`] as Turtle, to read or compare it. It holds the connectors' secrets,
@@ -617,6 +698,7 @@ impl ConfigStore {
     /// is what turns "rejected at write time" into "gone even when it wasn't."
     pub fn reload_product_graph(&self, ttl: &str) -> Result<(), ConfigStoreError> {
         let graph = product_graph();
+        let _writing = self.lock_writes();
         self.store.clear_graph(&graph)?;
         let parser = RdfParser::from_format(RdfFormat::Turtle).with_default_graph(graph);
         self.store.load_from_slice(parser, ttl)?;
@@ -677,6 +759,7 @@ impl ConfigStore {
             });
         }
 
+        let _writing = self.lock_writes();
         self.apply(Change {
             clear: vec![graph.clone()],
             insert: quads,
@@ -694,6 +777,7 @@ impl ConfigStore {
     /// successful delete.
     pub fn clear_named_graph(&self, graph: &NamedNode) -> Result<usize, ConfigStoreError> {
         self.reject_non_replaceable_graph(graph)?;
+        let _writing = self.lock_writes();
         let removed = self.named_graph_len(graph)?;
         self.apply(Change {
             clear: vec![graph.clone()],

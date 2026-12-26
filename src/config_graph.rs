@@ -1439,6 +1439,7 @@ impl<'a> ConfigGraph<'a> {
         label: Option<&str>,
         fields: &[(&str, Option<&str>)],
     ) -> Result<()> {
+        let _writing = self.store.lock_writes();
         let scope = scope.into();
         self.require_scope(scope)?;
 
@@ -1759,14 +1760,10 @@ impl<'a> ConfigGraph<'a> {
     //
     // **What this does not solve, stated here rather than discovered later.**
     //
-    // 1. *The write is not atomic.* `set_declared_connector` is read → merge → delete → rewrite,
-    //    and `ConfigStore` exposes no transaction API. Two concurrent calls can interleave as
-    //    read-A, read-B, write-A, write-B, and A's field is lost -- the same class of loss the
-    //    read-merge exists to prevent, reintroduced by the mechanism itself. In practice
-    //    `contreforts-config-api` funnels every write through a single writer actor
-    //    (`src/server.rs`'s `spawn_writer`), which serialises them -- but that is the API's
-    //    property, not this crate's, and a second embedder gets no such guarantee.
-    //    contreforts-config#11 "Unsettled 4" leaves whether to add a transaction out of scope.
+    // 1. *Raw writes are not kept out.* `set_declared_connector` is read → merge → delete →
+    //    rewrite, under the lock every writing method of this crate shares
+    //    (`ConfigStore::lock_writes`). Writes made through `ConfigStore::inner`, as by the raw
+    //    SPARQL `update` route, go around it.
     // 2. *`reject_kb_graph_reference` now sees carried-forward values.* `write_connector` runs
     //    D5's guard over every `Some` value it is handed, and after the merge that set includes
     //    stored values the caller never touched. A connector that somehow acquired a KB graph
@@ -1935,7 +1932,7 @@ impl<'a> ConfigGraph<'a> {
     /// it). The comparison trims both sides, and treats `None` and an empty value alike, since
     /// nothing between the route and the store normalises a value. Checked against the read the
     /// merge starts from, inside this call, so it holds as far as the write itself does (see the
-    /// section comment above on atomicity).
+    /// section comment above on raw writes).
     ///
     /// A parameter for the same reason `variants` is: this crate holds no declaration. An empty
     /// slice means "no bindings" and checks nothing.
@@ -1973,7 +1970,7 @@ impl<'a> ConfigGraph<'a> {
     /// patch writes nothing at all and leaves the stored connector untouched.
     ///
     /// See the section comment above this method for what it deliberately does not solve
-    /// (atomicity, D5's widened guard input, read-side requiredness).
+    /// (raw writes, D5's widened guard input, read-side requiredness).
     pub fn set_declared_connector<'s>(
         &self,
         scope: impl Into<Scope<'s>>,
@@ -1983,6 +1980,7 @@ impl<'a> ConfigGraph<'a> {
         variants: &[VariantRule],
         secret_bindings: &[SecretBinding],
     ) -> Result<()> {
+        let _writing = self.store.lock_writes();
         let scope = scope.into();
         self.require_scope(scope)?;
         let (descriptor, iris) = self.resolve_declared_connector(kind)?;
@@ -2141,6 +2139,7 @@ impl<'a> ConfigGraph<'a> {
     /// Register a new company in the config graph.
     /// Calling this again with the same slug is idempotent (overwrites name).
     pub fn add_company(&self, config: &CompanyConfig) -> Result<()> {
+        let _writing = self.store.lock_writes();
         let iri = namespaces::company_iri(&config.slug);
         let subject = self.node(&iri)?;
 
@@ -2212,6 +2211,7 @@ impl<'a> ConfigGraph<'a> {
 
     /// Remove a company and all its connectors from the config graph.
     pub fn remove_company(&self, slug: &str) -> Result<()> {
+        let _writing = self.store.lock_writes();
         let subject = self.node(&namespaces::company_iri(slug))?;
         let mut change = self.replacing(&subject)?;
         // By the company's own links, not kind by kind: a kind the host registered has no typed
@@ -3278,6 +3278,7 @@ impl<'a> ConfigGraph<'a> {
         company_slug: &str,
         config: &KnowledgeBaseConfig,
     ) -> Result<()> {
+        let _writing = self.store.lock_writes();
         self.require_company(company_slug)?;
 
         let resolved_instance =
@@ -3419,6 +3420,7 @@ impl<'a> ConfigGraph<'a> {
     /// Every check runs, and any refusal returns, before a single triple is removed -- a refused
     /// delete changes nothing, rather than rolling back a partial removal.
     pub fn remove_knowledge_base(&self, company_slug: &str, label: &str) -> Result<()> {
+        let _writing = self.store.lock_writes();
         if self.get_knowledge_base(company_slug, label)?.is_none() {
             return Err(ConfigGraphError::knowledge_base_unregistered(
                 company_slug,
@@ -3541,6 +3543,7 @@ impl<'a> ConfigGraph<'a> {
     /// store, corrupting both silently. An instance registered with `datadir: None` claims
     /// nothing and so can never collide on this check.
     pub fn set_kg_instance(&self, config: &KgInstanceConfig) -> Result<()> {
+        let _writing = self.store.lock_writes();
         if let Some(existing) = self.get_kg_instance(&config.label)?
             && existing.iri_prefix != config.iri_prefix
         {
@@ -3665,6 +3668,7 @@ impl<'a> ConfigGraph<'a> {
     /// resolves anything afterward. Fails if `old_label` is not registered, or if `new_label`
     /// already names a *different* instance.
     pub fn rename_kg_instance(&self, old_label: &str, new_label: &str) -> Result<()> {
+        let _writing = self.store.lock_writes();
         let existing = self.get_kg_instance(old_label)?.ok_or_else(|| {
             ConfigGraphError::InvalidIri(format!(
                 "no KG instance registered under label '{old_label}'"
@@ -3758,6 +3762,7 @@ impl<'a> ConfigGraph<'a> {
     /// Every check runs, and any refusal returns, before a single triple is removed -- a refused
     /// delete changes nothing, rather than rolling back a partial removal.
     pub fn remove_kg_instance(&self, label: &str) -> Result<()> {
+        let _writing = self.store.lock_writes();
         if self.get_kg_instance(label)?.is_none() {
             return Err(ConfigGraphError::kg_instance_unregistered_for_delete(label));
         }
@@ -3832,6 +3837,7 @@ impl<'a> ConfigGraph<'a> {
         format: OntologyFormat,
         data: &[u8],
     ) -> Result<ImportedOntologyConfig> {
+        let _writing = self.store.lock_writes();
         let graph_iri = imported_ontology_graph_iri(label);
         self.reject_ontology_graph_collision(label, &graph_iri)?;
 
@@ -3927,6 +3933,7 @@ impl<'a> ConfigGraph<'a> {
     /// imported concept, and this method must grow a blocked-by-mapping refusal in that same
     /// change -- the pattern [`Self::remove_knowledge_base`] already establishes.
     pub fn remove_imported_ontology(&self, label: &str) -> Result<usize> {
+        let _writing = self.store.lock_writes();
         let Some(record) = self.get_imported_ontology(label)? else {
             return Err(ConfigGraphError::imported_ontology_unregistered(label));
         };
@@ -3962,6 +3969,7 @@ impl<'a> ConfigGraph<'a> {
     /// Write (replacing) one imported ontology's definition record. `triple_count` is **not**
     /// written -- see [`ImportedOntologyConfig`]'s doc comment.
     fn write_imported_ontology_record(&self, record: &ImportedOntologyConfig) -> Result<()> {
+        let _writing = self.store.lock_writes();
         let node = self.node(&imported_ontology_iri(&record.label))?;
         let mut change = self.replacing(&node)?;
         change
@@ -4063,6 +4071,7 @@ impl<'a> ConfigGraph<'a> {
         label: Option<&str>,
         kb_label: &str,
     ) -> Result<()> {
+        let _writing = self.store.lock_writes();
         self.reject_kb_graph_reference(std::iter::once(kb_label))?;
 
         let conn_iri = namespaces::connector_iri(connector_kind, company_slug, label);
@@ -4431,6 +4440,7 @@ impl<'a> ConfigGraph<'a> {
     /// verbatim -- the exact violation `tests/kb_reference_guard.rs` proves is rejected for the
     /// Target-KB link -- through this equally legitimate, pre-existing entry point instead.
     pub fn set_agent(&self, company_slug: &str, config: &AgentConfig) -> Result<()> {
+        let _writing = self.store.lock_writes();
         self.require_company(company_slug)?;
         self.reject_kb_graph_reference(std::iter::once(config.knowledge_base_label.as_str()))?;
 
@@ -4555,6 +4565,7 @@ impl<'a> ConfigGraph<'a> {
 
     /// Remove an Agent and the company's link to it.
     pub fn remove_agent(&self, company_slug: &str, label: &str) -> Result<()> {
+        let _writing = self.store.lock_writes();
         let agent_iri = namespaces::agent_iri(company_slug, label);
         let agent_node = self.node(&agent_iri)?;
         let company_node = self.node(&namespaces::company_iri(company_slug))?;
@@ -4578,6 +4589,7 @@ impl<'a> ConfigGraph<'a> {
         company_slug: &str,
         config: &SparqlTemplateConfig,
     ) -> Result<()> {
+        let _writing = self.store.lock_writes();
         self.require_company(company_slug)?;
 
         let template_iri = namespaces::sparql_template_iri(company_slug, &config.label);
@@ -4670,6 +4682,7 @@ impl<'a> ConfigGraph<'a> {
 
     /// Remove a SPARQL template and the company's link to it.
     pub fn remove_sparql_template(&self, company_slug: &str, label: &str) -> Result<()> {
+        let _writing = self.store.lock_writes();
         let template_iri = namespaces::sparql_template_iri(company_slug, label);
         let template_node = self.node(&template_iri)?;
         let company_node = self.node(&namespaces::company_iri(company_slug))?;
@@ -4687,6 +4700,7 @@ impl<'a> ConfigGraph<'a> {
 
     /// Ensure default SPARQL templates are present for a company.
     pub fn ensure_default_templates(&self, company_slug: &str) -> Result<()> {
+        let _writing = self.store.lock_writes();
         let defaults = vec![
             SparqlTemplateConfig {
                 label: "find_by_type".into(),
@@ -4771,6 +4785,7 @@ impl<'a> ConfigGraph<'a> {
         connector_type: &str,
         label: Option<&str>,
     ) -> Result<()> {
+        let _writing = self.store.lock_writes();
         let scope = scope.into();
         // Was 11 near-identical match arms, one per connector kind, each differing only in
         // the literal kind string passed straight back into `connector_iri`. The kind names
@@ -4817,6 +4832,7 @@ impl<'a> ConfigGraph<'a> {
         group_path: &str,
         customer_slug: &str,
     ) -> Result<()> {
+        let _writing = self.store.lock_writes();
         let mapping_iri = namespaces::group_mapping_iri(
             connector_type,
             company_slug,

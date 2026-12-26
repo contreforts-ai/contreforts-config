@@ -37,11 +37,29 @@ It needs Rust 1.90, and no C++ toolchain.
 The datadir holds the store in `store/`. One process at a time can open it; a second one is
 refused. A record is saved as a whole or not at all, and is on disk when the call returns.
 
-Secrets are stored in clear, and a secret that was replaced or removed can stay in the files for
-some time: protect the datadir, its backups and its exports as you would the secrets.
+If writing to disk fails (a full disk, say), the call returns an error, but that does not say that
+nothing changed: the change can be visible until the program stops and be gone after that, or
+appear only after a restart. Restart once the disk is fixed, and check.
 
-- `ConfigStore::backup(path)` copies the store, while it is in use, to a new datadir.
+The writing methods of one store take turns. Writes through `ConfigStore::inner()` do not.
+
+- `ConfigStore::backup(path)` copies what the store holds, while it is in use, to a new datadir.
 - `ConfigStore::export_turtle(output)` writes the configuration graph as Turtle.
+
+### Secrets
+
+Secrets are stored in clear: protect the datadir, its backups and its exports as you would the
+secrets. A backup and an export hold only the current ones. The files of the live store can keep a
+replaced or removed secret for as long as the store lives. To get rid of them:
+
+1. stop whatever writes to the configuration;
+2. have the program call `ConfigStore::backup("<backup>")`;
+3. stop the program;
+4. delete the directory `<datadir>/store` and move `<backup>/store` to `<datadir>/store`;
+5. start the program.
+
+This deletes the old files; it does not overwrite the disk blocks they used. Older backups and
+Turtle files of an earlier version keep what they held.
 
 ### Coming from an earlier version
 
@@ -49,4 +67,7 @@ some time: protect the datadir, its backups and its exports as you would the sec
   newest readable backup if they are damaged. They are left as they are and never read again. Going
   back to the earlier version finds the configuration as it was that day; delete them once you no
   longer need that, as they hold the secrets too.
-- **A RocksDB store**: refused, with the command that exports it to `config_graph.ttl`.
+- **A RocksDB store**: refused until a configuration is read from the Turtle files, with the
+  command that exports it. Export to a temporary name, then rename to `config_graph.ttl`. That
+  command leaves out imported ontologies: dump each one's graph to `ontologies/<label>.ttl` before
+  renaming.

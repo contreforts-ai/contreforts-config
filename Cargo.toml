@@ -38,6 +38,8 @@ urlencoding = { workspace = true }
 # must stand on its own even outside this superproject) -- same explicit-path
 # shape `contreforts-kg`'s own manifest already uses for this dependency.
 contreforts-declaration = { path = "../contreforts-core/declaration" }
+# Reentrant lock that keeps writers apart: oxnative does not detect conflicting transactions.
+parking_lot = "0.12"
 # Says what `ConfigStore::open` imports or moves.
 tracing = { workspace = true }
 
