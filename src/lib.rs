@@ -1,12 +1,8 @@
 //! `contreforts-config` — configuration's own Oxigraph store and datadir,
 //! separate from `contreforts-kg`'s knowledge-graph store.
 //!
-//! Skeleton only (contreforts/contreforts-workspace#58 D2): the failing tests
-//! under `tests/` pin the intended shape (its own datadir resolution, its own
-//! `ConfigStore::open`, a named error for an unusable path, and isolation
-//! between instances) before any of it is implemented. See
-//! contreforts/contreforts-workspace#18 for the design this crate exists to
-//! satisfy.
+//! See contreforts/contreforts-workspace#18 for the design this crate exists to satisfy, and
+//! README.md for how it stores the configuration.
 //!
 //! D3c (contreforts/contreforts-workspace#58, comment 7904) populates this crate from the
 //! generalised config-graph engine (`config_graph` module below): the 11 `*ConnectorConfig`
@@ -47,16 +43,12 @@ pub use config_graph::{
     CisoAssistantConnectorConfig, CompanyConfig, ConfigGraph, ConnectorConfig,
     ErpNextConnectorConfig, ForgejoConnectorConfig, GitlabConnectorConfig, ImportedOntologyConfig,
     KgInstanceConfig, KnowledgeBaseConfig, MatrixConnectorConfig, O365ConnectorAuth,
-    O365ConnectorConfig, OntologyFormat, PennylaneConnectorConfig, SmtpConnectorConfig,
+    O365ConnectorConfig, OntologyFormat, PennylaneConnectorConfig, Scope, SmtpConnectorConfig,
     SmtpTlsMode, SparqlTemplateConfig, StalwartConnectorConfig, TextMirrorConnectorConfig,
     VectorStoreColumnType, VectorStoreConnectorConfig, VectorStoreKind, VisioConnectorConfig,
     all_connector_kinds, imported_ontology_graph_iri, register_connector_kind,
 };
-pub use migration::{
-    MigrationOutcome, relabel_singleton_erpnext_connectors, verify_config_graph_copy,
-};
-#[cfg(feature = "legacy-combined-store-migration")]
-pub use migration::{migrate_config_graph_if_needed, migrate_rocksdb_datadir_if_needed};
+pub use migration::relabel_singleton_erpnext_connectors;
 // Deliberately *not* re-exported as a bare `Result` at this crate's root: this file's own
 // `ConfigStoreError`-returning functions below already spell `Result<T, ConfigStoreError>` with
 // two type parameters, and bringing `error::Result<T>` (one type parameter) into scope here
@@ -65,14 +57,16 @@ pub use migration::{migrate_config_graph_if_needed, migrate_rocksdb_datadir_if_n
 pub use error::ConfigGraphError;
 
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use contreforts_core::namespaces::{CONFIG_GRAPH, CORE_NS};
 use oxigraph::io::{RdfFormat, RdfParseError, RdfParser};
-use oxigraph::model::{GraphName, NamedNode, Quad, Term};
+use oxigraph::model::{GraphName, Literal, NamedNode, Quad, Term};
 use oxigraph::sparql::{QueryResults, QuerySolution, SparqlEvaluator};
-use oxigraph::store::{LoaderError, StorageError, Store};
+use oxigraph::store::{LoaderError, SerializerError, StorageError, Store};
+use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 
 /// The config store's location under the per-user OS data directory.
 ///
@@ -153,6 +147,11 @@ pub const PRODUCT_GRAPH: &str = "https://contreforts.ds-labs.org/data/graph/prod
 /// [`PRODUCT_GRAPH`] or [`contreforts_core::namespaces::CONFIG_GRAPH`].
 pub const IMPORTED_ONTOLOGY_GRAPH_PREFIX: &str =
     "https://contreforts.ds-labs.org/data/graph/ontology/";
+
+/// The graph holding the mark that the Turtle files of an earlier version were imported. It is the
+/// store's own: whoever takes raw writes must refuse it, as without the mark the next
+/// [`ConfigStore::open`] imports those files again.
+pub const IMPORT_MARK_GRAPH: &str = "https://contreforts.ds-labs.org/data/graph/config-store";
 
 /// Env var used to override the config store's datadir, mirroring
 /// `contreforts-core::GraphConfig`'s `GRAPH_STORE_PATH` but with its own name
@@ -251,9 +250,8 @@ fn per_user_default_from(data_dir: Option<PathBuf>) -> Result<PathBuf, ConfigSto
 #[derive(thiserror::Error, Debug)]
 pub enum ConfigStoreError {
     /// [`ConfigStore::open`]'s datadir could not be created or is unusable (for example, a
-    /// regular file occupies where a directory component is required). No longer an oxigraph
-    /// `StorageError` -- this crate's store is in-memory (see `persistence` module doc), so
-    /// `open` only ever touches the filesystem itself, never oxigraph's own on-disk backend.
+    /// regular file occupies where a directory component is required), or another process, or
+    /// another [`ConfigStore`] of this one, has it open.
     #[error("cannot open config store at {path}: {source}")]
     Open {
         path: PathBuf,
@@ -299,20 +297,6 @@ pub enum ConfigStoreError {
     #[error("failed to load the reserved product graph: {0}")]
     ProductGraphLoad(#[from] LoaderError),
 
-    /// [`crate::verify_config_graph_copy`] found the config store's `CONFIG_GRAPH` copy
-    /// incomplete relative to the combined store's own `CONFIG_GRAPH` (contreforts-workspace#58,
-    /// D8 part 2a). Returned as a named error, never a warning and never a lower-count "success"
-    /// -- an incomplete copy of hand-entered, non-regenerable data must refuse to proceed.
-    /// Names both the source's total triple count and how many were actually found in the
-    /// config store, so an operator can see exactly how incomplete the copy was.
-    #[error(
-        "config graph copy verification failed: expected {expected} triple(s) from the \
-         combined store's CONFIG_GRAPH, found only {found} in the config store -- the copy is \
-         incomplete, so migration has not completed; the combined store's own CONFIG_GRAPH is \
-         left untouched, so a retry (or manual investigation) can start from a known-good source"
-    )]
-    ConfigGraphCopyIncomplete { expected: usize, found: usize },
-
     /// [`ConfigStore::replace_named_graph`] / [`ConfigStore::clear_named_graph`] refused to
     /// operate on [`contreforts_core::namespaces::CONFIG_GRAPH`]. Both methods *replace* a graph's
     /// whole contents; pointed at the config graph that is a one-call wipe of every company,
@@ -348,23 +332,20 @@ pub enum ConfigStoreError {
     #[error("failed to parse the supplied RDF: {0}")]
     RdfParse(#[from] RdfParseError),
 
-    /// A named graph could not be serialized for on-disk persistence (`persistence` module).
-    /// Distinct from [`Self::Storage`] (an oxigraph store operation failing) and
-    /// [`Self::RdfParse`] (an operator-supplied payload failing to parse) -- this is this
-    /// crate's own dump-to-disk step, on the write side.
-    #[error("failed to serialize named graph <{graph}> for on-disk persistence: {reason}")]
-    PersistSerialize { graph: String, reason: String },
+    /// [`ConfigStore::export_turtle`] failed, most often to write its output.
+    #[error("cannot export the configuration: {0}")]
+    Export(#[from] SerializerError),
 
-    /// Writing (or reading back) a persisted graph file failed at the filesystem level -- disk
-    /// full, permissions, or similar. Every mutating [`ConfigStore`] method persists
-    /// synchronously before returning `Ok`, so this surfaces at exactly the call that would
-    /// otherwise have reported success over a write that never reached disk.
-    #[error("failed to persist named graph <{graph}> to {path}: {source}")]
-    PersistWrite {
-        graph: String,
-        path: PathBuf,
-        source: std::io::Error,
-    },
+    /// [`ConfigStore::open`] found a RocksDB store in the datadir and nothing newer. Opened as if
+    /// it were new, it would look like an empty configuration.
+    #[error(
+        "{path} holds a RocksDB store, which this version cannot read, and no configuration was \
+         found to import. Export it with `oxigraph dump --location {path} --graph {CONFIG_GRAPH} \
+         --format ttl --file {path}/config_graph.ttl.tmp`, then rename that file to \
+         config_graph.ttl, or use another datadir. This leaves out imported ontologies: before \
+         renaming, dump each one's graph the same way to {path}/ontologies/<label>.ttl"
+    )]
+    RocksDbDatadir { path: PathBuf },
 
     /// [`ConfigStore::open`] found an ERPNext instance stored at the old two-segment singleton IRI
     /// `connector/erpnext/{slug}` while `connector/erpnext/{slug}/default`, where it would move
@@ -375,12 +356,13 @@ pub enum ConfigStoreError {
     #[error(
         "ERPNext is a labelled connector kind now: the instance stored at <{legacy}> would move \
          to <{target}>, which already holds an instance -- refusing to merge the two; remove \
-         one of them from the config graph and start again"
+         one of them from the config graph (from config_graph.ttl if it was not imported yet) \
+         and start again"
     )]
     LegacyErpNextLabelTaken { legacy: String, target: String },
 
-    /// [`ConfigStore::open`] found a persisted graph file that fails to parse, and none of its
-    /// last `attempted` backup generations parse either. Refused rather than silently starting
+    /// [`ConfigStore::open`] found a Turtle file of an earlier version that fails to parse, and
+    /// none of its last `attempted` backup generations parse either. Refused rather than silently starting
     /// that graph empty -- this crate's recurring rule (contreforts-workspace#18) applied to
     /// storage corruption instead of an unusable path.
     #[error(
@@ -395,138 +377,214 @@ pub enum ConfigStoreError {
     },
 }
 
+/// Quads to change together: the graphs in `clear` are emptied, then `remove` and `insert` apply,
+/// in that order.
+#[derive(Default)]
+pub(crate) struct Change {
+    pub(crate) clear: Vec<NamedNode>,
+    pub(crate) remove: Vec<Quad>,
+    pub(crate) insert: Vec<Quad>,
+}
+
+fn product_graph() -> NamedNode {
+    NamedNode::new(PRODUCT_GRAPH).expect("PRODUCT_GRAPH is a valid IRI")
+}
+
+/// In [`IMPORT_MARK_GRAPH`]: the Turtle files of an earlier version, if there were any, have been
+/// imported. Without it a configuration emptied since would be filled again from them.
+fn imported_mark() -> Quad {
+    let node = |iri: String| NamedNode::new(iri).expect("a constant IRI is valid");
+    let graph = node(IMPORT_MARK_GRAPH.to_string());
+    Quad::new(
+        graph.clone(),
+        node(format!("{CORE_NS}turtleFilesImported")),
+        Literal::from(true),
+        graph,
+    )
+}
+
 /// Configuration's own persistent Oxigraph store, wrapping an `Arc<Store>` so
 /// it can be cloned cheaply and shared across the process, independent of
 /// `contreforts-kg`'s knowledge-graph store.
 #[derive(Clone)]
 pub struct ConfigStore {
     store: Arc<Store>,
-    /// The filesystem path this store was opened at. Used only for diagnostic logging
-    /// (`migration::migrate_config_graph_if_needed` naming both the source and destination
-    /// paths on the one path that genuinely needs to be loud) -- nothing in this crate resolves
-    /// behaviour from it. Kept `Option` (always `Some` since contreforts-workspace#58 D8 part
-    /// 2b deleted this struct's only other constructor, `from_arc`, which had no path of its
-    /// own) rather than narrowed to a bare `PathBuf`: that would be a public API change outside
-    /// this chain's remit, and every caller already handles the `None` case (`unwrap_or_else`),
-    /// so there is nothing broken by leaving it as-is.
+    /// The datadir this store was opened at, always `Some`.
     path: Option<PathBuf>,
+    /// See [`Self::lock_writes`].
+    writing: Arc<ReentrantMutex<()>>,
 }
 
 impl ConfigStore {
-    /// Open or create a config store rooted at `path`: an in-memory Oxigraph `Store` (this crate
-    /// ships no RocksDB backend -- see the `persistence` module doc) loaded from whatever
-    /// `path` already holds.
+    /// Open or create the config store in the datadir `path`: an oxnative store in its `store`
+    /// directory, which one process at a time can hold open.
     ///
     /// Returns [`ConfigStoreError::Open`] — never panics, never silently
     /// falls back to a temp or current directory — when `path` cannot be
     /// used (for example, a regular file occupies where a directory
-    /// component is required).
+    /// component is required, or another process has it open).
     ///
-    /// Loads [`CONFIG_GRAPH`] from `path`'s persisted file, then every imported ontology
-    /// **registered in [`CONFIG_GRAPH`]** (not by scanning `path`'s `ontologies/` directory --
-    /// the definition record is what makes an import enumerable, per
-    /// [`IMPORTED_ONTOLOGY_GRAPH_PREFIX`]'s own doc comment, so a stray file with no record is
-    /// deliberately left unloaded rather than resurrected). [`PRODUCT_GRAPH`] is never loaded
-    /// here: it holds no persisted file at all, and starts empty until a caller reloads it from
-    /// the binary's own compiled-in Turtle ([`Self::reload_product_graph`]).
+    /// The first time, the Turtle files an earlier version kept in `path` are imported, in one
+    /// transaction with the mark that they were; they are left as they are. A datadir older still,
+    /// which holds a RocksDB store and from which no configuration is read, is refused
+    /// ([`ConfigStoreError::RocksDbDatadir`]).
     ///
-    /// Then moves an ERPNext instance stored at the old singleton IRI to the label `default`
+    /// [`PRODUCT_GRAPH`] starts empty until a caller reloads it from the binary's own compiled-in
+    /// Turtle ([`Self::reload_product_graph`]).
+    ///
+    /// An ERPNext instance stored at the old singleton IRI moves to the label `default`
     /// ([`migration::relabel_singleton_erpnext_connectors`]), refusing with
-    /// [`ConfigStoreError::LegacyErpNextLabelTaken`] when that label is already taken.
+    /// [`ConfigStoreError::LegacyErpNextLabelTaken`] when that label is already taken. An import
+    /// that is refused is not committed, so the files can be edited.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ConfigStoreError> {
         let path = path.as_ref();
-        std::fs::create_dir_all(path).map_err(|source| ConfigStoreError::Open {
+        let unusable = |source| ConfigStoreError::Open {
             path: path.to_path_buf(),
             source,
-        })?;
-
-        let store = Store::new()?;
-        let this = Self {
-            store: Arc::new(store),
-            path: Some(path.to_path_buf()),
         };
+        std::fs::create_dir_all(path).map_err(unusable)?;
+        let directory = path.join("store");
+        // Read before the store is created, so that a refusal leaves the datadir as it was.
+        let import = (!directory.exists())
+            .then(|| Self::read_import(path))
+            .transpose()?;
+        let store = Store::open(&directory).map_err(|e| unusable(std::io::Error::other(e)))?;
+        let this = Self::over(store, path);
 
-        let config_graph_node = NamedNode::new(CONFIG_GRAPH).expect("CONFIG_GRAPH is a valid IRI");
-        let config_graph_path = path.join(
-            persistence::graph_relpath(CONFIG_GRAPH).expect("CONFIG_GRAPH always maps to a file"),
-        );
-        persistence::load_graph_with_recovery(&this.store, &config_graph_path, &config_graph_node)?;
-
-        for graph_iri in this.registered_ontology_graph_iris()? {
-            let Some(rel) = persistence::graph_relpath(&graph_iri) else {
-                continue;
+        let mark = imported_mark();
+        if !this.store.contains(&mark)? {
+            let mut insert = match import {
+                Some(quads) => quads,
+                None => Self::read_import(path)?,
             };
-            let node = NamedNode::new(&graph_iri).map_err(|source| ConfigStoreError::CorruptGraphFile {
-                path: path.join(&rel),
-                attempted: 0,
-                reason: format!("CONFIG_GRAPH registers an invalid ontology graph IRI {graph_iri:?}: {source}"),
+            insert.push(mark);
+            this.apply(Change {
+                insert,
+                ..Change::default()
             })?;
-            persistence::load_graph_with_recovery(&this.store, &path.join(&rel), &node)?;
         }
-
+        this.store.clear_graph(&product_graph())?;
         migration::relabel_singleton_erpnext_connectors(&this)?;
 
         Ok(this)
     }
 
-    /// Every graph IRI a `CONFIG_GRAPH`-resident `ImportedOntology` record names, read with the
-    /// same `?graph` shape [`config_graph::ConfigGraph::list_imported_ontologies`] queries --
-    /// duplicated rather than shared because that method lives one layer up (on `ConfigGraph`,
-    /// which wraps a `&ConfigStore` that does not exist yet at the point [`Self::open`] needs
-    /// this).
-    fn registered_ontology_graph_iris(&self) -> Result<Vec<String>, ConfigStoreError> {
-        let sparql = format!(
-            "SELECT ?graph WHERE {{ \
-             GRAPH <{CONFIG_GRAPH}> {{ ?ont a <{CORE_NS}ImportedOntology> ; <{CORE_NS}graphIri> ?graph }} \
-             }}"
-        );
-        Ok(self
-            .select(&sparql)?
-            .into_iter()
-            .filter_map(|row| {
-                row.into_iter()
-                    .find(|(name, _)| name == "graph")
-                    .map(|(_, v)| v)
-            })
-            .collect())
+    fn over(store: Store, path: &Path) -> Self {
+        Self {
+            store: Arc::new(store),
+            path: Some(path.to_path_buf()),
+            writing: Arc::default(),
+        }
     }
 
-    /// Borrow the underlying Oxigraph store.
+    /// What the Turtle files in the datadir `path` give the store, ERPNext instances relabelled.
+    fn read_import(path: &Path) -> Result<Vec<Quad>, ConfigStoreError> {
+        let quads = persistence::read_turtle_files(path)?;
+        if quads.is_empty() {
+            // RocksDB's own file: opened as new, its configuration would look empty.
+            if path.join("CURRENT").exists() {
+                return Err(ConfigStoreError::RocksDbDatadir {
+                    path: path.to_path_buf(),
+                });
+            }
+            return Ok(quads);
+        }
+        tracing::info!(path = %path.display(), triples = quads.len(), "config store: importing the Turtle files of an earlier version");
+        // Relabelled in memory: a refusal must come before anything is committed.
+        let staging = Self::over(Store::new()?, path);
+        staging.apply(Change {
+            insert: quads,
+            ..Change::default()
+        })?;
+        migration::relabel_singleton_erpnext_connectors(&staging)?;
+        Ok(staging.store.iter().collect::<Result<_, _>>()?)
+    }
+
+    /// Keeps the other writers of this store out, those of its clones included. oxnative does not
+    /// detect conflicting transactions, so every method that writes holds this from its first read
+    /// to its commit. Reentrant, as such methods call each other.
+    pub(crate) fn lock_writes(&self) -> ReentrantMutexGuard<'_, ()> {
+        self.writing.lock()
+    }
+
+    /// Borrow the underlying Oxigraph store. What is written through it is sure to be on disk only
+    /// after its `flush`; the methods of this crate that write do it themselves. Writes through it
+    /// also go around the lock those methods share, and can interleave with them.
     pub fn inner(&self) -> &Store {
         &self.store
     }
 
-    /// Serialize `graph`'s current contents to its on-disk file (see the `persistence` module
-    /// doc), or does nothing for a graph this crate never persists ([`PRODUCT_GRAPH`] -- rebuilt
-    /// from compiled-in Turtle at every startup, so a copy on disk would only ever be stale).
+    /// Makes `change` as a whole, or not at all, and returns once it is safely on disk. A reader
+    /// sees the store before it or after it.
     ///
-    /// Called at the end of every operation that mutates a named graph's contents -- in this
-    /// file and in [`config_graph`] alike -- so a caller that gets `Ok(())` back already has the
-    /// write durable on disk; there is no separate flush step to forget.
-    pub(crate) fn persist_graph(&self, graph: &NamedNode) -> Result<(), ConfigStoreError> {
-        let Some(dir) = &self.path else {
-            return Ok(());
-        };
-        let Some(rel) = persistence::graph_relpath(graph.as_str()) else {
-            return Ok(());
-        };
+    /// An error does not say that nothing changed. If the flush fails, the change is already
+    /// committed: readers see it until the program stops, and it may be gone after that. A commit
+    /// that fails part way can also show only after a restart.
+    pub(crate) fn apply(&self, change: Change) -> Result<(), ConfigStoreError> {
+        let _writing = self.lock_writes();
+        let mut transaction = self.store.start_transaction()?;
+        for graph in &change.clear {
+            transaction.clear_graph(graph)?;
+        }
+        for quad in &change.remove {
+            transaction.remove(quad);
+        }
+        for quad in &change.insert {
+            transaction.insert(quad);
+        }
+        transaction.commit()?;
+        Ok(self.store.flush()?)
+    }
 
-        let mut buf = Vec::new();
+    /// Copies what the store holds now to the new datadir `path`, which [`Self::open`] can then
+    /// open. It works while the store is in use, and refuses a `path` that already holds one.
+    ///
+    /// The copy holds the connectors' secrets, in clear, as the store does, but none that were
+    /// replaced or removed. The files of the live store can keep those for as long as it lives. To
+    /// get rid of them: take a backup once nothing writes any more, stop the program, delete
+    /// `<datadir>/store` and move the backup's `store` directory there.
+    pub fn backup(&self, path: impl AsRef<Path>) -> Result<(), ConfigStoreError> {
+        let path = path.as_ref();
+        let unusable = |path: &Path, source| ConfigStoreError::Open {
+            path: path.to_path_buf(),
+            source,
+        };
+        std::fs::create_dir_all(path).map_err(|e| unusable(path, e))?;
+        let directory = path.join("store");
+        if directory.exists() {
+            let taken = std::io::ErrorKind::AlreadyExists.into();
+            return Err(unusable(&directory, taken));
+        }
+        // Written beside, then renamed: a copy that is cut off is not taken for a backup.
+        let partial = path.join("store.partial");
+        std::fs::create_dir(&partial).map_err(|e| unusable(&partial, e))?;
+        if let Err(error) = self.copy_into(&partial) {
+            let _ = std::fs::remove_dir_all(&partial);
+            return Err(error);
+        }
+        std::fs::rename(&partial, &directory).map_err(|e| unusable(&directory, e))
+    }
+
+    /// Writes the current quads to a new store at `directory`. Not a copy of the files, which can
+    /// still hold replaced and removed secrets.
+    fn copy_into(&self, directory: &Path) -> Result<(), ConfigStoreError> {
+        let copy = Store::open(directory)?;
+        let mut transaction = copy.start_transaction()?;
+        // One iterator reads one state of the store.
+        for quad in self.store.iter() {
+            transaction.insert(&quad?);
+        }
+        transaction.commit()?;
+        Ok(copy.flush()?)
+    }
+
+    /// Writes [`CONFIG_GRAPH`] as Turtle, to read or compare it. It holds the connectors' secrets,
+    /// in clear.
+    pub fn export_turtle(&self, output: impl Write) -> Result<(), ConfigStoreError> {
+        let graph = NamedNode::new(CONFIG_GRAPH).expect("CONFIG_GRAPH is a valid IRI");
         self.store
-            .dump_graph_to_writer(graph, RdfFormat::Turtle, &mut buf)
-            .map_err(|source| ConfigStoreError::PersistSerialize {
-                graph: graph.as_str().to_string(),
-                reason: source.to_string(),
-            })?;
-
-        let file_path = dir.join(&rel);
-        persistence::atomic_write_with_backups(&file_path, &buf).map_err(|source| {
-            ConfigStoreError::PersistWrite {
-                graph: graph.as_str().to_string(),
-                path: file_path,
-                source,
-            }
-        })
+            .dump_graph_to_writer(&graph, RdfFormat::Turtle, output)?;
+        Ok(())
     }
 
     /// The filesystem path this store was opened at.
@@ -592,13 +650,15 @@ impl ConfigStore {
         object: &Term,
         graph: &NamedNode,
     ) -> Result<(), ConfigStoreError> {
-        self.store.remove(&Quad::new(
-            subject.clone(),
-            predicate.clone(),
-            object.clone(),
-            GraphName::NamedNode(graph.clone()),
-        ))?;
-        self.persist_graph(graph)
+        self.apply(Change {
+            remove: vec![Quad::new(
+                subject.clone(),
+                predicate.clone(),
+                object.clone(),
+                GraphName::NamedNode(graph.clone()),
+            )],
+            ..Change::default()
+        })
     }
 
     /// Write one quad, refusing to target [`PRODUCT_GRAPH`] (contreforts-workspace#58 D6; #19
@@ -619,13 +679,15 @@ impl ConfigStore {
                 graph: PRODUCT_GRAPH.to_string(),
             });
         }
-        self.store.insert(&Quad::new(
-            subject.clone(),
-            predicate.clone(),
-            object.clone(),
-            GraphName::NamedNode(graph.clone()),
-        ))?;
-        self.persist_graph(graph)
+        self.apply(Change {
+            insert: vec![Quad::new(
+                subject.clone(),
+                predicate.clone(),
+                object.clone(),
+                GraphName::NamedNode(graph.clone()),
+            )],
+            ..Change::default()
+        })
     }
 
     /// Rebuild [`PRODUCT_GRAPH`] from `ttl`, replacing whatever it held before
@@ -635,7 +697,8 @@ impl ConfigStore {
     /// [`Self::insert_quad`]'s guard another way does not survive the next restart -- the reload
     /// is what turns "rejected at write time" into "gone even when it wasn't."
     pub fn reload_product_graph(&self, ttl: &str) -> Result<(), ConfigStoreError> {
-        let graph = NamedNode::new(PRODUCT_GRAPH).expect("PRODUCT_GRAPH is a valid IRI");
+        let graph = product_graph();
+        let _writing = self.lock_writes();
         self.store.clear_graph(&graph)?;
         let parser = RdfParser::from_format(RdfFormat::Turtle).with_default_graph(graph);
         self.store.load_from_slice(parser, ttl)?;
@@ -696,9 +759,12 @@ impl ConfigStore {
             });
         }
 
-        self.store.clear_graph(graph)?;
-        self.store.extend(quads)?;
-        self.persist_graph(graph)?;
+        let _writing = self.lock_writes();
+        self.apply(Change {
+            clear: vec![graph.clone()],
+            insert: quads,
+            ..Change::default()
+        })?;
         self.named_graph_len(graph)
     }
 
@@ -711,9 +777,12 @@ impl ConfigStore {
     /// successful delete.
     pub fn clear_named_graph(&self, graph: &NamedNode) -> Result<usize, ConfigStoreError> {
         self.reject_non_replaceable_graph(graph)?;
+        let _writing = self.lock_writes();
         let removed = self.named_graph_len(graph)?;
-        self.store.clear_graph(graph)?;
-        self.persist_graph(graph)?;
+        self.apply(Change {
+            clear: vec![graph.clone()],
+            ..Change::default()
+        })?;
         Ok(removed)
     }
 

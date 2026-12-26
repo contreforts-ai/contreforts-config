@@ -55,7 +55,7 @@ use contreforts_declaration::{
 };
 
 use crate::error::{ConfigGraphError, Result};
-use crate::{ConfigStore, IMPORTED_ONTOLOGY_GRAPH_PREFIX};
+use crate::{Change, ConfigStore, IMPORTED_ONTOLOGY_GRAPH_PREFIX};
 
 // ── Public config types ───────────────────────────────────────────────────────
 
@@ -802,6 +802,53 @@ impl ConnectorConfig {
 // pick a different predicate set per variant — already lives; duplicating it into a second,
 // parallel static table would not remove any of the duplication this issue exists to remove.
 
+/// What a connector's configuration belongs to: one company, or the installation as a whole (a
+/// setting of the host itself, which no company owns). A `&str` is the slug of a company.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope<'a> {
+    Company(&'a str),
+    Installation,
+}
+
+impl<'a> From<&'a str> for Scope<'a> {
+    fn from(slug: &'a str) -> Self {
+        Self::Company(slug)
+    }
+}
+
+impl<'a> From<&'a String> for Scope<'a> {
+    fn from(slug: &'a String) -> Self {
+        Self::Company(slug)
+    }
+}
+
+impl Scope<'_> {
+    /// The node its connectors hang from.
+    fn owner_iri(self) -> String {
+        match self {
+            Self::Company(slug) => namespaces::company_iri(slug),
+            Self::Installation => format!("{}installation", namespaces::DATA_NS),
+        }
+    }
+
+    fn connector_iri(self, kind: &str, label: Option<&str>) -> String {
+        match self {
+            Self::Company(slug) => namespaces::connector_iri(kind, slug, label),
+            Self::Installation => {
+                let base = format!(
+                    "{}/connector/{}",
+                    self.owner_iri(),
+                    urlencoding::encode(kind)
+                );
+                match label {
+                    Some(label) => format!("{base}/{}", urlencoding::encode(label)),
+                    None => base,
+                }
+            }
+        }
+    }
+}
+
 /// Static shape of one connector kind, shared by the write and read paths so the class name
 /// and IRI `kind` cannot drift between `set_*`, `get_*` and `list_*` for the same connector.
 struct ConnectorDescriptor {
@@ -1106,36 +1153,6 @@ fn parse_declared_field<T: std::str::FromStr>(
     }
 }
 
-// ── Store helpers ─────────────────────────────────────────────────────────────
-//
-// `contreforts-config`'s measured surface (contreforts-workspace#58, comment 7904) adds exactly
-// three primitives to `ConfigStore`: `select`, `inner`, `remove_quad`. Every other write this
-// engine performed through `contreforts_kg::GraphStore`'s convenience helpers
-// (`insert_in_named_graph`, `remove_subject_from_named_graph`) is reimplemented here, in terms
-// of those three primitives only, rather than growing `ConfigStore`'s own public surface with
-// methods nothing outside this module needs (ruling 4: no `ConfigStore::in_memory()`, and by the
-// same logic, no speculative `ConfigStore` convenience methods either).
-
-fn insert_in_named_graph(
-    store: &ConfigStore,
-    subject: &NamedNode,
-    predicate: &NamedNode,
-    object: &Term,
-    graph: &NamedNode,
-    persist: bool,
-) -> Result<()> {
-    store.inner().insert(&Quad::new(
-        subject.clone(),
-        predicate.clone(),
-        object.clone(),
-        GraphName::NamedNode(graph.clone()),
-    ))?;
-    if persist {
-        store.persist_graph(graph)?;
-    }
-    Ok(())
-}
-
 /// IRI for a KG instance's own definition record (contreforts-workspace#58 D4), scoped by its
 /// **label**. A plain, hand-entered config-graph IRI -- rooted at the fixed `DATA_NS`, like
 /// `namespaces::company_iri` and friends -- never one of the entity/instance-data IRIs an
@@ -1180,93 +1197,6 @@ pub fn imported_ontology_graph_iri(label: &str) -> String {
         "{IMPORTED_ONTOLOGY_GRAPH_PREFIX}{}",
         urlencoding::encode(label)
     )
-}
-
-fn remove_subject_from_named_graph(
-    store: &ConfigStore,
-    subject: &NamedNode,
-    graph: &NamedNode,
-) -> Result<()> {
-    let quads: Vec<_> = store
-        .inner()
-        .quads_for_pattern(Some(subject.into()), None, None, Some(graph.into()))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    for quad in quads {
-        store.inner().remove(&quad)?;
-    }
-    store.persist_graph(graph)?;
-    Ok(())
-}
-
-/// `remove_subject_from_named_graph` with a set of predicates **held back**.
-///
-/// The counterpart of [`remove_subject_predicate_from_named_graph`], and the shape a
-/// `ConnectorNamespace::Core` kind needs (#13). That kind has no declared field set, so
-/// there is no list to narrow the delete window *to* — which is why the whole-subject wipe
-/// survived W6 and why the four undeclared kinds went on losing their
-/// `{CORE_NS}targetKnowledgeBase` on every re-save.
-///
-/// Inverting the question answers it: `write_connector` does not need to know every
-/// predicate it writes, only every predicate it does **not own**. That list is short, it is
-/// the same for every kind, and it does not grow when a connector does.
-///
-/// Stated as a rule rather than a special case: **the idempotence wipe may not destroy a
-/// triple this engine did not write.** `targetKnowledgeBase` is written by
-/// `set_connector_target_kb` and by nothing here.
-fn remove_subject_from_named_graph_except(
-    store: &ConfigStore,
-    subject: &NamedNode,
-    graph: &NamedNode,
-    keep: &[&NamedNode],
-    persist: bool,
-) -> Result<()> {
-    let quads: Vec<_> = store
-        .inner()
-        .quads_for_pattern(Some(subject.into()), None, None, Some(graph.into()))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    for quad in quads {
-        if keep.iter().any(|p| quad.predicate.as_str() == p.as_str()) {
-            continue;
-        }
-        store.inner().remove(&quad)?;
-    }
-    if persist {
-        store.persist_graph(graph)?;
-    }
-    Ok(())
-}
-
-/// `remove_subject_from_named_graph` narrowed by one predicate -- the same
-/// `quads_for_pattern` + `remove` loop with the predicate slot bound instead of wildcarded.
-///
-/// This exists for exactly one caller, `write_connector`'s idempotence wipe (phase F W6,
-/// contreforts/contreforts-config#11 change **A**): the connector subject carries triples this
-/// engine does **not** own -- `{CORE_NS}targetKnowledgeBase`, written by
-/// `set_connector_target_kb` -- and a whole-subject delete destroys them on every save. See the
-/// long comment at that call site for why the two windows must match.
-fn remove_subject_predicate_from_named_graph(
-    store: &ConfigStore,
-    subject: &NamedNode,
-    predicate: &NamedNode,
-    graph: &NamedNode,
-    persist: bool,
-) -> Result<()> {
-    let quads: Vec<_> = store
-        .inner()
-        .quads_for_pattern(
-            Some(subject.into()),
-            Some(predicate.into()),
-            None,
-            Some(graph.into()),
-        )
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    for quad in quads {
-        store.inner().remove(&quad)?;
-    }
-    if persist {
-        store.persist_graph(graph)?;
-    }
-    Ok(())
 }
 
 /// The two declared datatypes for which the empty string is a legitimate lexical form, spelled
@@ -1410,51 +1340,59 @@ impl<'a> ConfigGraph<'a> {
         NamedNode::new(iri).map_err(|_| ConfigGraphError::InvalidIri(iri.to_string()))
     }
 
-    fn write_triple(&self, subject: &NamedNode, predicate_iri: &str, object: Term) -> Result<()> {
-        let pred = self.node(predicate_iri)?;
-        insert_in_named_graph(self.store, subject, &pred, &object, &self.graph, true)
+    /// The triple to write, for a [`Change`].
+    fn triple(&self, subject: &NamedNode, predicate_iri: &str, object: Term) -> Result<Quad> {
+        let predicate = self.node(predicate_iri)?;
+        let graph = GraphName::NamedNode(self.graph.clone());
+        Ok(Quad::new(subject.clone(), predicate, object, graph))
     }
 
-    /// `write_triple` without the per-call [`crate::ConfigStore::persist_graph`] -- for a caller
-    /// that is about to make several such writes to `self.graph` (always the same physical file,
-    /// see [`ConfigGraph`]'s `graph` field) and persist once itself after the last one, instead of
-    /// re-serializing and re-persisting the whole graph after every single triple.
-    fn write_triple_no_persist(
-        &self,
-        subject: &NamedNode,
-        predicate_iri: &str,
-        object: Term,
-    ) -> Result<()> {
-        let pred = self.node(predicate_iri)?;
-        insert_in_named_graph(self.store, subject, &pred, &object, &self.graph, false)
+    fn type_triple(&self, subject: &NamedNode, type_iri: &str) -> Result<Quad> {
+        let class = Term::NamedNode(self.node(type_iri)?);
+        self.triple(subject, &format!("{RDF}type"), class)
     }
 
-    /// Writes one field's literal, typed from `datatype_iri` when the declaration supplies one
+    /// One field's literal, typed from `datatype_iri` when the declaration supplies one
     /// (contreforts-kg#25) -- a plain (untyped) literal otherwise, exactly as before this
     /// issue. `datatype_iri` is `None` for every case-2 (undeclared kind) write and for a
     /// declared field whose property shape has no `sh:datatype`; see
     /// `ConnectorNamespace::field_datatype`, the single place that decides which.
-    fn write_literal(
+    fn literal_triple(
         &self,
         subject: &NamedNode,
         predicate_iri: &str,
         value: &str,
         datatype_iri: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<Quad> {
         let literal = self.typed_literal(value, datatype_iri)?;
-        self.write_triple(subject, predicate_iri, Term::Literal(literal))
+        self.triple(subject, predicate_iri, Term::Literal(literal))
     }
 
-    /// `write_literal` without the per-call persist -- see [`Self::write_triple_no_persist`].
-    fn write_literal_no_persist(
+    /// What the store holds on `subject`, for one predicate or for all of them.
+    fn subject_quads(
         &self,
         subject: &NamedNode,
-        predicate_iri: &str,
-        value: &str,
-        datatype_iri: Option<&str>,
-    ) -> Result<()> {
-        let literal = self.typed_literal(value, datatype_iri)?;
-        self.write_triple_no_persist(subject, predicate_iri, Term::Literal(literal))
+        predicate: Option<&NamedNode>,
+    ) -> Result<Vec<Quad>> {
+        Ok(self
+            .store
+            .inner()
+            .quads_for_pattern(
+                Some(subject.into()),
+                predicate.map(Into::into),
+                None,
+                Some((&self.graph).into()),
+            )
+            .collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// A change that replaces all the store holds on `subject`: a method adds the triples to
+    /// write, then applies it, so that a record is never half written.
+    fn replacing(&self, subject: &NamedNode) -> Result<Change> {
+        Ok(Change {
+            remove: self.subject_quads(subject, None)?,
+            ..Change::default()
+        })
     }
 
     /// Builds one field's literal term: `Literal::new_typed_literal(value, datatype)` when
@@ -1469,17 +1407,6 @@ impl<'a> ConfigGraph<'a> {
             Some(dt) => Literal::new_typed_literal(value, self.node(dt)?),
             None => Literal::new_simple_literal(value),
         })
-    }
-
-    fn write_type(&self, subject: &NamedNode, type_iri: &str) -> Result<()> {
-        let type_node = self.node(type_iri)?;
-        self.write_triple(subject, &format!("{RDF}type"), Term::NamedNode(type_node))
-    }
-
-    /// `write_type` without the per-call persist -- see [`Self::write_triple_no_persist`].
-    fn write_type_no_persist(&self, subject: &NamedNode, type_iri: &str) -> Result<()> {
-        let type_node = self.node(type_iri)?;
-        self.write_triple_no_persist(subject, &format!("{RDF}type"), Term::NamedNode(type_node))
     }
 
     /// Resolve `descriptor.kind`'s `ConnectorNamespace` -- case 1 (declared) when
@@ -1505,18 +1432,20 @@ impl<'a> ConfigGraph<'a> {
     /// label-scoped IRI shape; `fields` is `(predicate, value)` — `None` values are skipped
     /// entirely, so an absent optional field stays absent rather than becoming an
     /// empty-string literal.
-    fn write_connector(
+    fn write_connector<'s>(
         &self,
-        company_slug: &str,
+        scope: impl Into<Scope<'s>>,
         descriptor: &ConnectorDescriptor,
         label: Option<&str>,
         fields: &[(&str, Option<&str>)],
     ) -> Result<()> {
-        self.require_company(company_slug)?;
+        let _writing = self.store.lock_writes();
+        let scope = scope.into();
+        self.require_scope(scope)?;
 
-        let conn_iri = namespaces::connector_iri(descriptor.kind, company_slug, label);
+        let conn_iri = scope.connector_iri(descriptor.kind, label);
         let conn_node = self.node(&conn_iri)?;
-        let company_node = self.node(&namespaces::company_iri(company_slug))?;
+        let owner_node = self.node(&scope.owner_iri())?;
         let ns = self.connector_namespace(descriptor);
         let type_iri = ns.class_iri(descriptor);
 
@@ -1637,23 +1566,20 @@ impl<'a> ConfigGraph<'a> {
         // -- `an_undeclared_kind_still_wipes_the_whole_subject` fails if a later change extends
         // the narrowing to `Core` kinds, making the extension a reviewed event rather than an
         // inherited one.
+        let mut change = Change::default();
         match &ns {
             ConnectorNamespace::Declared(iris) => {
                 let rdf_type = format!("{RDF}type");
                 let predicates = iris.field_iris.values().map(String::as_str).chain([
-                    // `rdf:type` is written unconditionally by `write_type` below, so it is part
-                    // of the write window and must be part of the delete window.
+                    // `rdf:type` is written unconditionally below, so it is part of the write
+                    // window and must be part of the delete window.
                     rdf_type.as_str(),
                 ]);
                 for predicate_iri in predicates {
-                    let pred = self.node(predicate_iri)?;
-                    remove_subject_predicate_from_named_graph(
-                        self.store,
-                        &conn_node,
-                        &pred,
-                        &self.graph,
-                        false,
-                    )?;
+                    let predicate = self.node(predicate_iri)?;
+                    change
+                        .remove
+                        .extend(self.subject_quads(&conn_node, Some(&predicate))?);
                 }
             }
             ConnectorNamespace::Core => {
@@ -1667,33 +1593,23 @@ impl<'a> ConfigGraph<'a> {
                 // keys on exactly that link -- so the knowledge base silently became
                 // deletable, and a save nobody thought of as a write to the KB graph was
                 // what unlocked it.
-                let target_kb = self.node(&format!("{CORE_NS}targetKnowledgeBase"))?;
-                remove_subject_from_named_graph_except(
-                    self.store,
-                    &conn_node,
-                    &self.graph,
-                    &[&target_kb],
-                    false,
-                )?;
+                let target_kb = format!("{CORE_NS}targetKnowledgeBase");
+                change.remove = self.subject_quads(&conn_node, None)?;
+                change.remove.retain(|q| q.predicate.as_str() != target_kb);
             }
         }
 
-        // Every delete and write above targets `self.graph` in-memory only (`persist: false` /
-        // `_no_persist`) -- a single `persist_graph` call below, once every mutation this call
-        // makes is applied, replaces what used to be one full graph dump + atomic write + backup
-        // rotation per deleted predicate and per written field.
-        self.write_type_no_persist(&conn_node, &type_iri)?;
+        change.insert.push(self.type_triple(&conn_node, &type_iri)?);
         for (predicate_iri, value, datatype_iri) in &resolved_fields {
-            self.write_literal_no_persist(&conn_node, predicate_iri, value, *datatype_iri)?;
+            let triple = self.literal_triple(&conn_node, predicate_iri, value, *datatype_iri)?;
+            change.insert.push(triple);
         }
-        self.write_triple_no_persist(
-            &company_node,
+        change.insert.push(self.triple(
+            &owner_node,
             &format!("{CORE_NS}hasConnector"),
             Term::NamedNode(conn_node),
-        )?;
-
-        self.store.persist_graph(&self.graph)?;
-        Ok(())
+        )?);
+        Ok(self.store.apply(change)?)
     }
 
     /// Builds the small RDF graph a `write_connector` call is about to write for one
@@ -1731,14 +1647,15 @@ impl<'a> ConfigGraph<'a> {
     /// `(predicate, required)`; required predicates sit in the main graph pattern (missing
     /// one means no match at all, mirroring every hand-written `get_*` query this replaces),
     /// optional ones are each wrapped in their own `OPTIONAL { }`.
-    fn fetch_connector(
+    fn fetch_connector<'s>(
         &self,
-        company_slug: &str,
+        scope: impl Into<Scope<'s>>,
         descriptor: &ConnectorDescriptor,
         label: Option<&str>,
         fields: &[(&str, bool)],
     ) -> Result<Option<BTreeMap<String, String>>> {
-        let conn_iri = namespaces::connector_iri(descriptor.kind, company_slug, label);
+        let scope = scope.into();
+        let conn_iri = scope.connector_iri(descriptor.kind, label);
         let ns = self.connector_namespace(descriptor);
         let type_iri = ns.class_iri(descriptor);
 
@@ -1782,12 +1699,13 @@ impl<'a> ConfigGraph<'a> {
     /// Labels of every connector of one type registered for a company, via the same
     /// `<company> hasConnector ?conn . ?conn a <Type> ; label ?label` pattern every
     /// label-scoped `list_*` used to spell out individually.
-    fn list_connector_labels(
+    fn list_connector_labels<'s>(
         &self,
-        company_slug: &str,
+        scope: impl Into<Scope<'s>>,
         descriptor: &ConnectorDescriptor,
     ) -> Result<Vec<String>> {
-        let company_iri = namespaces::company_iri(company_slug);
+        let scope = scope.into();
+        let owner_iri = scope.owner_iri();
         let ns = self.connector_namespace(descriptor);
         let type_iri = ns.class_iri(descriptor);
         let label_iri = ns.field_iri("label")?;
@@ -1796,7 +1714,7 @@ impl<'a> ConfigGraph<'a> {
         let sparql = format!(
             "SELECT ?label WHERE {{ \
              GRAPH <{CONFIG_GRAPH}> {{ \
-               <{company_iri}> <{CORE_NS}hasConnector> ?conn . \
+               <{owner_iri}> <{CORE_NS}hasConnector> ?conn . \
                ?conn a <{type_iri}> ; <{label_iri}> ?label \
              }} }}"
         );
@@ -1812,23 +1730,22 @@ impl<'a> ConfigGraph<'a> {
     /// unsorted. For a singleton kind, `["default"]` when it is configured and `[]` otherwise
     /// (singletons carry no label). Errors like [`Self::get_declared_connector`] for an unknown
     /// or undeclared kind.
-    pub fn list_declared_connector_labels(
+    pub fn list_declared_connector_labels<'s>(
         &self,
-        company_slug: &str,
+        scope: impl Into<Scope<'s>>,
         kind: &str,
     ) -> Result<Vec<String>> {
+        let scope = scope.into();
         let (descriptor, _) = self.resolve_declared_connector(kind)?;
         if descriptor.singleton {
-            let configured = self
-                .get_declared_connector(company_slug, kind, None)?
-                .is_some();
+            let configured = self.get_declared_connector(scope, kind, None)?.is_some();
             return Ok(if configured {
                 vec!["default".to_string()]
             } else {
                 Vec::new()
             });
         }
-        self.list_connector_labels(company_slug, descriptor)
+        self.list_connector_labels(scope, descriptor)
     }
 
     // ── Generic declared-vocabulary connector read/write ─────────────────────
@@ -1843,14 +1760,10 @@ impl<'a> ConfigGraph<'a> {
     //
     // **What this does not solve, stated here rather than discovered later.**
     //
-    // 1. *The write is not atomic.* `set_declared_connector` is read → merge → delete → rewrite,
-    //    and `ConfigStore` exposes no transaction API. Two concurrent calls can interleave as
-    //    read-A, read-B, write-A, write-B, and A's field is lost -- the same class of loss the
-    //    read-merge exists to prevent, reintroduced by the mechanism itself. In practice
-    //    `contreforts-config-api` funnels every write through a single writer actor
-    //    (`src/server.rs`'s `spawn_writer`), which serialises them -- but that is the API's
-    //    property, not this crate's, and a second embedder gets no such guarantee.
-    //    contreforts-config#11 "Unsettled 4" leaves whether to add a transaction out of scope.
+    // 1. *Raw writes are not kept out.* `set_declared_connector` is read → merge → delete →
+    //    rewrite, under the lock every writing method of this crate shares
+    //    (`ConfigStore::lock_writes`). Writes made through `ConfigStore::inner`, as by the raw
+    //    SPARQL `update` route, go around it.
     // 2. *`reject_kb_graph_reference` now sees carried-forward values.* `write_connector` runs
     //    D5's guard over every `Some` value it is handed, and after the merge that set includes
     //    stored values the caller never touched. A connector that somehow acquired a KB graph
@@ -1933,13 +1846,14 @@ impl<'a> ConfigGraph<'a> {
     /// `normalised_connector_label`. `require_company` runs first -- `fetch_connector` alone does
     /// not check it, so an unregistered company would otherwise be `Ok(None)`, indistinguishable
     /// from "company exists, connector not configured", and W7 serves both from one route.
-    pub fn get_declared_connector(
+    pub fn get_declared_connector<'s>(
         &self,
-        company_slug: &str,
+        scope: impl Into<Scope<'s>>,
         kind: &str,
         label: Option<&str>,
     ) -> Result<Option<BTreeMap<String, String>>> {
-        self.require_company(company_slug)?;
+        let scope = scope.into();
+        self.require_scope(scope)?;
         let (descriptor, iris) = self.resolve_declared_connector(kind)?;
         let normalised = normalised_connector_label(descriptor, label);
 
@@ -1947,7 +1861,7 @@ impl<'a> ConfigGraph<'a> {
             .into_iter()
             .map(|name| (name, false))
             .collect();
-        self.fetch_connector(company_slug, descriptor, normalised.as_deref(), &fields)
+        self.fetch_connector(scope, descriptor, normalised.as_deref(), &fields)
     }
 
     /// Apply a patch to one connector, keyed by declared local name.
@@ -2018,7 +1932,7 @@ impl<'a> ConfigGraph<'a> {
     /// it). The comparison trims both sides, and treats `None` and an empty value alike, since
     /// nothing between the route and the store normalises a value. Checked against the read the
     /// merge starts from, inside this call, so it holds as far as the write itself does (see the
-    /// section comment above on atomicity).
+    /// section comment above on raw writes).
     ///
     /// A parameter for the same reason `variants` is: this crate holds no declaration. An empty
     /// slice means "no bindings" and checks nothing.
@@ -2056,17 +1970,19 @@ impl<'a> ConfigGraph<'a> {
     /// patch writes nothing at all and leaves the stored connector untouched.
     ///
     /// See the section comment above this method for what it deliberately does not solve
-    /// (atomicity, D5's widened guard input, read-side requiredness).
-    pub fn set_declared_connector(
+    /// (raw writes, D5's widened guard input, read-side requiredness).
+    pub fn set_declared_connector<'s>(
         &self,
-        company_slug: &str,
+        scope: impl Into<Scope<'s>>,
         kind: &str,
         label: Option<&str>,
         patch: &BTreeMap<String, Option<String>>,
         variants: &[VariantRule],
         secret_bindings: &[SecretBinding],
     ) -> Result<()> {
-        self.require_company(company_slug)?;
+        let _writing = self.store.lock_writes();
+        let scope = scope.into();
+        self.require_scope(scope)?;
         let (descriptor, iris) = self.resolve_declared_connector(kind)?;
         let normalised = normalised_connector_label(descriptor, label);
 
@@ -2113,12 +2029,8 @@ impl<'a> ConfigGraph<'a> {
 
         let names = Self::declared_field_names(iris);
         let read_fields: Vec<(&str, bool)> = names.iter().map(|name| (*name, false)).collect();
-        let stored = self.fetch_connector(
-            company_slug,
-            descriptor,
-            normalised.as_deref(),
-            &read_fields,
-        )?;
+        let stored =
+            self.fetch_connector(scope, descriptor, normalised.as_deref(), &read_fields)?;
         // Against the read the merge starts from, so the check and the write see one state.
         if let Some(stored) = &stored {
             refuse_secret_destination_change(stored, patch, secret_bindings)?;
@@ -2219,7 +2131,7 @@ impl<'a> ConfigGraph<'a> {
             .iter()
             .map(|name| (*name, merged.get(*name).map(String::as_str)))
             .collect();
-        self.write_connector(company_slug, descriptor, normalised.as_deref(), &pairs)
+        self.write_connector(scope, descriptor, normalised.as_deref(), &pairs)
     }
 
     // ── Company CRUD ──────────────────────────────────────────────────────────
@@ -2227,29 +2139,32 @@ impl<'a> ConfigGraph<'a> {
     /// Register a new company in the config graph.
     /// Calling this again with the same slug is idempotent (overwrites name).
     pub fn add_company(&self, config: &CompanyConfig) -> Result<()> {
+        let _writing = self.store.lock_writes();
         let iri = namespaces::company_iri(&config.slug);
         let subject = self.node(&iri)?;
 
         // Remove stale name triples to make this idempotent.
         let name_pred = self.node(&format!("{CORE_NS}name"))?;
-        let quads: Vec<_> = self
-            .store
-            .inner()
-            .quads_for_pattern(
-                Some((&subject).into()),
-                Some((&name_pred).into()),
-                None,
-                Some((&self.graph).into()),
-            )
-            .collect::<std::result::Result<_, _>>()?;
-        for q in quads {
-            self.store.inner().remove(&q)?;
-        }
-
-        self.write_type(&subject, &format!("{CORE_NS}Company"))?;
-        self.write_literal(&subject, &format!("{CORE_NS}slug"), &config.slug, None)?;
-        self.write_literal(&subject, &format!("{CORE_NS}name"), &config.name, None)?;
-        Ok(())
+        let mut change = Change {
+            remove: self.subject_quads(&subject, Some(&name_pred))?,
+            ..Change::default()
+        };
+        change
+            .insert
+            .push(self.type_triple(&subject, &format!("{CORE_NS}Company"))?);
+        change.insert.push(self.literal_triple(
+            &subject,
+            &format!("{CORE_NS}slug"),
+            &config.slug,
+            None,
+        )?);
+        change.insert.push(self.literal_triple(
+            &subject,
+            &format!("{CORE_NS}name"),
+            &config.name,
+            None,
+        )?);
+        Ok(self.store.apply(change)?)
     }
 
     /// Return all registered companies.
@@ -2296,12 +2211,18 @@ impl<'a> ConfigGraph<'a> {
 
     /// Remove a company and all its connectors from the config graph.
     pub fn remove_company(&self, slug: &str) -> Result<()> {
-        for connector in self.list_connectors(slug)? {
-            self.remove_connector(slug, connector.connector_type(), connector.label())?;
+        let _writing = self.store.lock_writes();
+        let subject = self.node(&namespaces::company_iri(slug))?;
+        let mut change = self.replacing(&subject)?;
+        // By the company's own links, not kind by kind: a kind the host registered has no typed
+        // method, and its secrets must not stay behind.
+        let has_connector = self.node(&format!("{CORE_NS}hasConnector"))?;
+        for link in self.subject_quads(&subject, Some(&has_connector))? {
+            if let Term::NamedNode(connector) = &link.object {
+                change.remove.extend(self.subject_quads(connector, None)?);
+            }
         }
-        let iri = namespaces::company_iri(slug);
-        let subject = self.node(&iri)?;
-        remove_subject_from_named_graph(self.store, &subject, &self.graph)
+        Ok(self.store.apply(change)?)
     }
 
     // ── Connector CRUD ────────────────────────────────────────────────────────
@@ -3357,6 +3278,7 @@ impl<'a> ConfigGraph<'a> {
         company_slug: &str,
         config: &KnowledgeBaseConfig,
     ) -> Result<()> {
+        let _writing = self.store.lock_writes();
         self.require_company(company_slug)?;
 
         let resolved_instance =
@@ -3379,33 +3301,46 @@ impl<'a> ConfigGraph<'a> {
         let kb_node = self.node(&kb_iri)?;
         let company_node = self.node(&namespaces::company_iri(company_slug))?;
 
-        remove_subject_from_named_graph(self.store, &kb_node, &self.graph)?;
+        let mut change = self.replacing(&kb_node)?;
 
-        self.write_type(&kb_node, &format!("{CORE_NS}KnowledgeBase"))?;
-        self.write_literal(&kb_node, &format!("{CORE_NS}label"), &config.label, None)?;
+        change
+            .insert
+            .push(self.type_triple(&kb_node, &format!("{CORE_NS}KnowledgeBase"))?);
+        change.insert.push(self.literal_triple(
+            &kb_node,
+            &format!("{CORE_NS}label"),
+            &config.label,
+            None,
+        )?);
         if let Some(graph) = &config.graph {
-            self.write_literal(&kb_node, &format!("{CORE_NS}graphIri"), graph, None)?;
+            change.insert.push(self.literal_triple(
+                &kb_node,
+                &format!("{CORE_NS}graphIri"),
+                graph,
+                None,
+            )?);
         }
         if let Some(instance_label) = &resolved_instance {
-            self.write_literal(
+            change.insert.push(self.literal_triple(
                 &kb_node,
                 &format!("{CORE_NS}kgInstanceLabel"),
                 instance_label,
                 None,
-            )?;
+            )?);
         }
-        self.write_literal(
+        change.insert.push(self.literal_triple(
             &kb_node,
             &format!("{CORE_NS}vectorStoreLabel"),
             &config.vector_store_label,
             None,
-        )?;
+        )?);
 
-        self.write_triple(
+        change.insert.push(self.triple(
             &company_node,
             &format!("{CORE_NS}hasKnowledgeBase"),
             Term::NamedNode(kb_node),
-        )
+        )?);
+        Ok(self.store.apply(change)?)
     }
 
     /// Fetch a specific KnowledgeBase by label.
@@ -3485,6 +3420,7 @@ impl<'a> ConfigGraph<'a> {
     /// Every check runs, and any refusal returns, before a single triple is removed -- a refused
     /// delete changes nothing, rather than rolling back a partial removal.
     pub fn remove_knowledge_base(&self, company_slug: &str, label: &str) -> Result<()> {
+        let _writing = self.store.lock_writes();
         if self.get_knowledge_base(company_slug, label)?.is_none() {
             return Err(ConfigGraphError::knowledge_base_unregistered(
                 company_slug,
@@ -3514,14 +3450,14 @@ impl<'a> ConfigGraph<'a> {
         let company_node = self.node(&namespaces::company_iri(company_slug))?;
         let has_kb_pred = self.node(&format!("{CORE_NS}hasKnowledgeBase"))?;
 
-        remove_subject_from_named_graph(self.store, &kb_node, &self.graph)?;
-        self.store.remove_quad(
-            &company_node,
-            &has_kb_pred,
-            &Term::NamedNode(kb_node),
-            &self.graph,
-        )?;
-        Ok(())
+        let mut change = self.replacing(&kb_node)?;
+        change.remove.push(Quad::new(
+            company_node,
+            has_kb_pred,
+            kb_node,
+            self.graph.clone(),
+        ));
+        Ok(self.store.apply(change)?)
     }
 
     /// The `(kind, label)` of a connector in `company_slug` whose Target-KB link
@@ -3607,6 +3543,7 @@ impl<'a> ConfigGraph<'a> {
     /// store, corrupting both silently. An instance registered with `datadir: None` claims
     /// nothing and so can never collide on this check.
     pub fn set_kg_instance(&self, config: &KgInstanceConfig) -> Result<()> {
+        let _writing = self.store.lock_writes();
         if let Some(existing) = self.get_kg_instance(&config.label)?
             && existing.iri_prefix != config.iri_prefix
         {
@@ -3635,19 +3572,31 @@ impl<'a> ConfigGraph<'a> {
 
         let iri = kg_instance_iri(&config.label);
         let node = self.node(&iri)?;
-        remove_subject_from_named_graph(self.store, &node, &self.graph)?;
-        self.write_type(&node, &format!("{CORE_NS}KgInstance"))?;
-        self.write_literal(&node, &format!("{CORE_NS}label"), &config.label, None)?;
-        self.write_literal(
+        let mut change = self.replacing(&node)?;
+        change
+            .insert
+            .push(self.type_triple(&node, &format!("{CORE_NS}KgInstance"))?);
+        change.insert.push(self.literal_triple(
+            &node,
+            &format!("{CORE_NS}label"),
+            &config.label,
+            None,
+        )?);
+        change.insert.push(self.literal_triple(
             &node,
             &format!("{CORE_NS}iriPrefix"),
             &config.iri_prefix,
             None,
-        )?;
+        )?);
         if let Some(datadir) = &config.datadir {
-            self.write_literal(&node, &format!("{CORE_NS}datadir"), datadir, None)?;
+            change.insert.push(self.literal_triple(
+                &node,
+                &format!("{CORE_NS}datadir"),
+                datadir,
+                None,
+            )?);
         }
-        Ok(())
+        Ok(self.store.apply(change)?)
     }
 
     /// Fetch a single KG instance by label, or `None` if not registered.
@@ -3719,6 +3668,7 @@ impl<'a> ConfigGraph<'a> {
     /// resolves anything afterward. Fails if `old_label` is not registered, or if `new_label`
     /// already names a *different* instance.
     pub fn rename_kg_instance(&self, old_label: &str, new_label: &str) -> Result<()> {
+        let _writing = self.store.lock_writes();
         let existing = self.get_kg_instance(old_label)?.ok_or_else(|| {
             ConfigGraphError::InvalidIri(format!(
                 "no KG instance registered under label '{old_label}'"
@@ -3735,21 +3685,33 @@ impl<'a> ConfigGraph<'a> {
         }
 
         let old_node = self.node(&kg_instance_iri(old_label))?;
-        remove_subject_from_named_graph(self.store, &old_node, &self.graph)?;
+        let mut change = self.replacing(&old_node)?;
 
         let new_node = self.node(&kg_instance_iri(new_label))?;
-        self.write_type(&new_node, &format!("{CORE_NS}KgInstance"))?;
-        self.write_literal(&new_node, &format!("{CORE_NS}label"), new_label, None)?;
-        self.write_literal(
+        change
+            .insert
+            .push(self.type_triple(&new_node, &format!("{CORE_NS}KgInstance"))?);
+        change.insert.push(self.literal_triple(
+            &new_node,
+            &format!("{CORE_NS}label"),
+            new_label,
+            None,
+        )?);
+        change.insert.push(self.literal_triple(
             &new_node,
             &format!("{CORE_NS}iriPrefix"),
             &existing.iri_prefix,
             None,
-        )?;
+        )?);
         if let Some(datadir) = &existing.datadir {
-            self.write_literal(&new_node, &format!("{CORE_NS}datadir"), datadir, None)?;
+            change.insert.push(self.literal_triple(
+                &new_node,
+                &format!("{CORE_NS}datadir"),
+                datadir,
+                None,
+            )?);
         }
-        Ok(())
+        Ok(self.store.apply(change)?)
     }
 
     /// The label of the registered instance currently holding `prefix`, if any. Checked in
@@ -3800,6 +3762,7 @@ impl<'a> ConfigGraph<'a> {
     /// Every check runs, and any refusal returns, before a single triple is removed -- a refused
     /// delete changes nothing, rather than rolling back a partial removal.
     pub fn remove_kg_instance(&self, label: &str) -> Result<()> {
+        let _writing = self.store.lock_writes();
         if self.get_kg_instance(label)?.is_none() {
             return Err(ConfigGraphError::kg_instance_unregistered_for_delete(label));
         }
@@ -3813,8 +3776,7 @@ impl<'a> ConfigGraph<'a> {
         }
 
         let node = self.node(&kg_instance_iri(label))?;
-        remove_subject_from_named_graph(self.store, &node, &self.graph)?;
-        Ok(())
+        Ok(self.store.apply(self.replacing(&node)?)?)
     }
 
     /// The `(company_slug, kb_label)` of a `KnowledgeBaseConfig`, across every registered
@@ -3875,6 +3837,7 @@ impl<'a> ConfigGraph<'a> {
         format: OntologyFormat,
         data: &[u8],
     ) -> Result<ImportedOntologyConfig> {
+        let _writing = self.store.lock_writes();
         let graph_iri = imported_ontology_graph_iri(label);
         self.reject_ontology_graph_collision(label, &graph_iri)?;
 
@@ -3970,6 +3933,7 @@ impl<'a> ConfigGraph<'a> {
     /// imported concept, and this method must grow a blocked-by-mapping refusal in that same
     /// change -- the pattern [`Self::remove_knowledge_base`] already establishes.
     pub fn remove_imported_ontology(&self, label: &str) -> Result<usize> {
+        let _writing = self.store.lock_writes();
         let Some(record) = self.get_imported_ontology(label)? else {
             return Err(ConfigGraphError::imported_ontology_unregistered(label));
         };
@@ -3978,7 +3942,7 @@ impl<'a> ConfigGraph<'a> {
         let removed = self.store.clear_named_graph(&graph_node)?;
 
         let record_node = self.node(&imported_ontology_iri(label))?;
-        remove_subject_from_named_graph(self.store, &record_node, &self.graph)?;
+        self.store.apply(self.replacing(&record_node)?)?;
         Ok(removed)
     }
 
@@ -4005,15 +3969,33 @@ impl<'a> ConfigGraph<'a> {
     /// Write (replacing) one imported ontology's definition record. `triple_count` is **not**
     /// written -- see [`ImportedOntologyConfig`]'s doc comment.
     fn write_imported_ontology_record(&self, record: &ImportedOntologyConfig) -> Result<()> {
+        let _writing = self.store.lock_writes();
         let node = self.node(&imported_ontology_iri(&record.label))?;
-        remove_subject_from_named_graph(self.store, &node, &self.graph)?;
-        self.write_type(&node, &format!("{CORE_NS}ImportedOntology"))?;
-        self.write_literal(&node, &format!("{CORE_NS}label"), &record.label, None)?;
-        self.write_literal(&node, &format!("{CORE_NS}graphIri"), &record.graph, None)?;
+        let mut change = self.replacing(&node)?;
+        change
+            .insert
+            .push(self.type_triple(&node, &format!("{CORE_NS}ImportedOntology"))?);
+        change.insert.push(self.literal_triple(
+            &node,
+            &format!("{CORE_NS}label"),
+            &record.label,
+            None,
+        )?);
+        change.insert.push(self.literal_triple(
+            &node,
+            &format!("{CORE_NS}graphIri"),
+            &record.graph,
+            None,
+        )?);
         if let Some(uri) = &record.source_uri {
-            self.write_literal(&node, &format!("{CORE_NS}sourceUri"), uri, None)?;
+            change.insert.push(self.literal_triple(
+                &node,
+                &format!("{CORE_NS}sourceUri"),
+                uri,
+                None,
+            )?);
         }
-        Ok(())
+        Ok(self.store.apply(change)?)
     }
 
     // ── KB-reference guard (contreforts-workspace#58 D5, second invariant) ───
@@ -4089,6 +4071,7 @@ impl<'a> ConfigGraph<'a> {
         label: Option<&str>,
         kb_label: &str,
     ) -> Result<()> {
+        let _writing = self.store.lock_writes();
         self.reject_kb_graph_reference(std::iter::once(kb_label))?;
 
         let conn_iri = namespaces::connector_iri(connector_kind, company_slug, label);
@@ -4096,23 +4079,13 @@ impl<'a> ConfigGraph<'a> {
         let pred_iri = format!("{CORE_NS}targetKnowledgeBase");
         let pred_node = self.node(&pred_iri)?;
 
-        // Idempotent: drop any previously-set target before writing the new one, so re-linking
-        // a connector replaces rather than accumulates a second literal.
-        let quads: Vec<_> = self
-            .store
-            .inner()
-            .quads_for_pattern(
-                Some((&conn_node).into()),
-                Some((&pred_node).into()),
-                None,
-                Some((&self.graph).into()),
-            )
-            .collect::<std::result::Result<_, _>>()?;
-        for quad in quads {
-            self.store.inner().remove(&quad)?;
-        }
-
-        self.write_literal(&conn_node, &pred_iri, kb_label, None)
+        // Idempotent: re-linking a connector replaces its target rather than adding a second one.
+        let change = Change {
+            remove: self.subject_quads(&conn_node, Some(&pred_node))?,
+            insert: vec![self.literal_triple(&conn_node, &pred_iri, kb_label, None)?],
+            ..Change::default()
+        };
+        Ok(self.store.apply(change)?)
     }
 
     /// The label of the knowledge base a connector targets, or `None` if never linked.
@@ -4467,6 +4440,7 @@ impl<'a> ConfigGraph<'a> {
     /// verbatim -- the exact violation `tests/kb_reference_guard.rs` proves is rejected for the
     /// Target-KB link -- through this equally legitimate, pre-existing entry point instead.
     pub fn set_agent(&self, company_slug: &str, config: &AgentConfig) -> Result<()> {
+        let _writing = self.store.lock_writes();
         self.require_company(company_slug)?;
         self.reject_kb_graph_reference(std::iter::once(config.knowledge_base_label.as_str()))?;
 
@@ -4474,29 +4448,47 @@ impl<'a> ConfigGraph<'a> {
         let agent_node = self.node(&agent_iri)?;
         let company_node = self.node(&namespaces::company_iri(company_slug))?;
 
-        remove_subject_from_named_graph(self.store, &agent_node, &self.graph)?;
+        let mut change = self.replacing(&agent_node)?;
 
-        self.write_type(&agent_node, &format!("{CORE_NS}Agent"))?;
-        self.write_literal(&agent_node, &format!("{CORE_NS}label"), &config.label, None)?;
+        change
+            .insert
+            .push(self.type_triple(&agent_node, &format!("{CORE_NS}Agent"))?);
+        change.insert.push(self.literal_triple(
+            &agent_node,
+            &format!("{CORE_NS}label"),
+            &config.label,
+            None,
+        )?);
         if let Some(name) = &config.display_name {
-            self.write_literal(&agent_node, &format!("{CORE_NS}displayName"), name, None)?;
+            change.insert.push(self.literal_triple(
+                &agent_node,
+                &format!("{CORE_NS}displayName"),
+                name,
+                None,
+            )?);
         }
-        self.write_literal(
+        change.insert.push(self.literal_triple(
             &agent_node,
             &format!("{CORE_NS}usesKnowledgeBase"),
             &config.knowledge_base_label,
             None,
-        )?;
+        )?);
         for channel in &config.channels {
             let value = format!("{}:{}", channel.kind, channel.label);
-            self.write_literal(&agent_node, &format!("{CORE_NS}usesChannel"), &value, None)?;
+            change.insert.push(self.literal_triple(
+                &agent_node,
+                &format!("{CORE_NS}usesChannel"),
+                &value,
+                None,
+            )?);
         }
 
-        self.write_triple(
+        change.insert.push(self.triple(
             &company_node,
             &format!("{CORE_NS}hasAgent"),
             Term::NamedNode(agent_node),
-        )
+        )?);
+        Ok(self.store.apply(change)?)
     }
 
     /// Fetch a specific Agent by label.
@@ -4573,19 +4565,20 @@ impl<'a> ConfigGraph<'a> {
 
     /// Remove an Agent and the company's link to it.
     pub fn remove_agent(&self, company_slug: &str, label: &str) -> Result<()> {
+        let _writing = self.store.lock_writes();
         let agent_iri = namespaces::agent_iri(company_slug, label);
         let agent_node = self.node(&agent_iri)?;
         let company_node = self.node(&namespaces::company_iri(company_slug))?;
         let has_agent_pred = self.node(&format!("{CORE_NS}hasAgent"))?;
 
-        remove_subject_from_named_graph(self.store, &agent_node, &self.graph)?;
-        self.store.remove_quad(
-            &company_node,
-            &has_agent_pred,
-            &Term::NamedNode(agent_node),
-            &self.graph,
-        )?;
-        Ok(())
+        let mut change = self.replacing(&agent_node)?;
+        change.remove.push(Quad::new(
+            company_node,
+            has_agent_pred,
+            agent_node,
+            self.graph.clone(),
+        ));
+        Ok(self.store.apply(change)?)
     }
 
     // ── SPARQL Template CRUD ──────────────────────────────────────────────────
@@ -4596,39 +4589,43 @@ impl<'a> ConfigGraph<'a> {
         company_slug: &str,
         config: &SparqlTemplateConfig,
     ) -> Result<()> {
+        let _writing = self.store.lock_writes();
         self.require_company(company_slug)?;
 
         let template_iri = namespaces::sparql_template_iri(company_slug, &config.label);
         let template_node = self.node(&template_iri)?;
         let company_node = self.node(&namespaces::company_iri(company_slug))?;
 
-        remove_subject_from_named_graph(self.store, &template_node, &self.graph)?;
+        let mut change = self.replacing(&template_node)?;
 
-        self.write_type(&template_node, &format!("{CORE_NS}SparqlTemplate"))?;
-        self.write_literal(
+        change
+            .insert
+            .push(self.type_triple(&template_node, &format!("{CORE_NS}SparqlTemplate"))?);
+        change.insert.push(self.literal_triple(
             &template_node,
             &format!("{CORE_NS}label"),
             &config.label,
             None,
-        )?;
-        self.write_literal(
+        )?);
+        change.insert.push(self.literal_triple(
             &template_node,
             &format!("{CORE_NS}description"),
             &config.description,
             None,
-        )?;
-        self.write_literal(
+        )?);
+        change.insert.push(self.literal_triple(
             &template_node,
             &format!("{CORE_NS}pattern"),
             &config.pattern,
             None,
-        )?;
+        )?);
 
-        self.write_triple(
+        change.insert.push(self.triple(
             &company_node,
             &format!("{CORE_NS}hasSparqlTemplate"),
             Term::NamedNode(template_node),
-        )
+        )?);
+        Ok(self.store.apply(change)?)
     }
 
     /// Fetch a specific SPARQL template by label.
@@ -4685,23 +4682,25 @@ impl<'a> ConfigGraph<'a> {
 
     /// Remove a SPARQL template and the company's link to it.
     pub fn remove_sparql_template(&self, company_slug: &str, label: &str) -> Result<()> {
+        let _writing = self.store.lock_writes();
         let template_iri = namespaces::sparql_template_iri(company_slug, label);
         let template_node = self.node(&template_iri)?;
         let company_node = self.node(&namespaces::company_iri(company_slug))?;
         let has_template_pred = self.node(&format!("{CORE_NS}hasSparqlTemplate"))?;
 
-        remove_subject_from_named_graph(self.store, &template_node, &self.graph)?;
-        self.store.remove_quad(
-            &company_node,
-            &has_template_pred,
-            &Term::NamedNode(template_node),
-            &self.graph,
-        )?;
-        Ok(())
+        let mut change = self.replacing(&template_node)?;
+        change.remove.push(Quad::new(
+            company_node,
+            has_template_pred,
+            template_node,
+            self.graph.clone(),
+        ));
+        Ok(self.store.apply(change)?)
     }
 
     /// Ensure default SPARQL templates are present for a company.
     pub fn ensure_default_templates(&self, company_slug: &str) -> Result<()> {
+        let _writing = self.store.lock_writes();
         let defaults = vec![
             SparqlTemplateConfig {
                 label: "find_by_type".into(),
@@ -4780,12 +4779,14 @@ impl<'a> ConfigGraph<'a> {
     ///
     /// For label-scoped connectors (every kind but pennylane), a missing `label` means
     /// `"default"`. For the single-instance connector (pennylane), `label` is ignored.
-    pub fn remove_connector(
+    pub fn remove_connector<'s>(
         &self,
-        company_slug: &str,
+        scope: impl Into<Scope<'s>>,
         connector_type: &str,
         label: Option<&str>,
     ) -> Result<()> {
+        let _writing = self.store.lock_writes();
+        let scope = scope.into();
         // Was 11 near-identical match arms, one per connector kind, each differing only in
         // the literal kind string passed straight back into `connector_iri`. The kind names
         // and their singleton/labelled shape now live in exactly one place —
@@ -4800,28 +4801,24 @@ impl<'a> ConfigGraph<'a> {
                 ))
             })?;
         let conn_iri = if descriptor.singleton {
-            namespaces::connector_iri(descriptor.kind, company_slug, None)
+            scope.connector_iri(descriptor.kind, None)
         } else {
-            namespaces::connector_iri(
-                descriptor.kind,
-                company_slug,
-                Some(label.unwrap_or("default")),
-            )
+            scope.connector_iri(descriptor.kind, Some(label.unwrap_or("default")))
         };
 
         let conn_node = self.node(&conn_iri)?;
-        let company_node = self.node(&namespaces::company_iri(company_slug))?;
+        let owner_node = self.node(&scope.owner_iri())?;
         let has_connector_pred = self.node(&format!("{CORE_NS}hasConnector"))?;
 
-        remove_subject_from_named_graph(self.store, &conn_node, &self.graph)?;
+        let mut change = self.replacing(&conn_node)?;
 
-        self.store.remove_quad(
-            &company_node,
-            &has_connector_pred,
-            &Term::NamedNode(conn_node),
-            &self.graph,
-        )?;
-        Ok(())
+        change.remove.push(Quad::new(
+            owner_node,
+            has_connector_pred,
+            conn_node,
+            self.graph.clone(),
+        ));
+        Ok(self.store.apply(change)?)
     }
 
     // ── Group → Customer mapping ────────────────────────────────────────────
@@ -4835,6 +4832,7 @@ impl<'a> ConfigGraph<'a> {
         group_path: &str,
         customer_slug: &str,
     ) -> Result<()> {
+        let _writing = self.store.lock_writes();
         let mapping_iri = namespaces::group_mapping_iri(
             connector_type,
             company_slug,
@@ -4843,33 +4841,33 @@ impl<'a> ConfigGraph<'a> {
         );
         let mapping_node = self.node(&mapping_iri)?;
 
-        remove_subject_from_named_graph(self.store, &mapping_node, &self.graph)?;
+        let mut change = self.replacing(&mapping_node)?;
 
-        self.write_literal(
+        change.insert.push(self.literal_triple(
             &mapping_node,
             &format!("{CORE_NS}groupPath"),
             group_path,
             None,
-        )?;
-        self.write_literal(
+        )?);
+        change.insert.push(self.literal_triple(
             &mapping_node,
             &format!("{CORE_NS}mapsToCustomer"),
             customer_slug,
             None,
-        )?;
-        self.write_literal(
+        )?);
+        change.insert.push(self.literal_triple(
             &mapping_node,
             &format!("{CORE_NS}connectorType"),
             connector_type,
             None,
-        )?;
-        self.write_literal(
+        )?);
+        change.insert.push(self.literal_triple(
             &mapping_node,
             &format!("{CORE_NS}connectorLabel"),
             connector_label,
             None,
-        )?;
-        Ok(())
+        )?);
+        Ok(self.store.apply(change)?)
     }
 
     /// Resolve the customer for a group path, walking parent paths.
@@ -4935,6 +4933,13 @@ impl<'a> ConfigGraph<'a> {
     }
 
     // ── helpers ───────────────────────────────────────────────────────────────
+
+    fn require_scope(&self, scope: Scope) -> Result<()> {
+        match scope {
+            Scope::Company(slug) => self.require_company(slug),
+            Scope::Installation => Ok(()),
+        }
+    }
 
     fn require_company(&self, slug: &str) -> Result<()> {
         if self.get_company(slug)?.is_none() {
