@@ -6,24 +6,11 @@ license.workspace = true
 authors.workspace = true
 description = "Configuration's own Oxigraph store and datadir, separate from contreforts-kg"
 
-[features]
-# Off by default: this crate's own store is pure in-memory + on-disk file persistence (see
-# `src/persistence.rs`) and needs no RocksDB. This feature exists only for
-# `migration::migrate_config_graph_if_needed`, which opens a *pre-existing* combined
-# contreforts-kg store -- itself RocksDB-backed -- to copy hand-entered configuration out of it
-# exactly once. A binary that still has environments needing that one-time copy enables this
-# explicitly; every other consumer never pulls the `oxrocksdb-sys` native/C++ build dependency
-# in at all.
-legacy-combined-store-migration = ["oxigraph/rocksdb"]
-
 [dependencies]
-# The store itself -- contreforts-workspace#18's design gives configuration its
-# own Oxigraph runtime, independent of contreforts-kg's. `default-features = false` at the
-# workspace root already keeps oxigraph's default `rocksdb` feature (and its `oxrocksdb-sys`
-# `cmake`/C++ toolchain dependency) off here -- `ConfigStore` opens no RocksDB-backed `Store`
-# anywhere (see `src/persistence.rs`). The `legacy-combined-store-migration` feature above
-# re-enables it, scoped to that one opt-in case.
-oxigraph = { workspace = true }
+# The store itself: contreforts-workspace#18's design gives configuration its own Oxigraph
+# runtime, independent of contreforts-kg's. `oxnative` is its storage: pure Rust, no RocksDB and no
+# C++ toolchain. Only the fork has it, so the workspace must patch oxigraph: see README.md.
+oxigraph = { workspace = true, features = ["oxnative"] }
 # Named error for an unusable store path (contreforts-workspace#58 D2) -- no
 # panic, no silent fallback to a temp or current directory.
 thiserror = { workspace = true }
@@ -51,11 +38,7 @@ urlencoding = { workspace = true }
 # must stand on its own even outside this superproject) -- same explicit-path
 # shape `contreforts-kg`'s own manifest already uses for this dependency.
 contreforts-declaration = { path = "../contreforts-core/declaration" }
-# `migration::migrate_config_graph_if_needed` logs at `info` on the one path that genuinely
-# needs to be loud -- the real, one-time copy of hand-entered configuration out of the combined
-# store (contreforts-workspace#58, D8 part 2a) -- and stays silent on every no-op path. Same
-# crate every other logging call site in the workspace already uses (e.g.
-# `contreforts-kg/src/orchestrator.rs`).
+# Says what `ConfigStore::open` imports or moves.
 tracing = { workspace = true }
 
 [dev-dependencies]
