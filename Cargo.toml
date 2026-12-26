@@ -59,3 +59,5 @@ tempfile = "3"
 # struct field alone. Dev-only -- no production code in this crate serializes
 # to JSON itself.
 serde_json = { workspace = true }
+# To read what is logged (`tests/secret_logs.rs`).
+tracing-subscriber = "0.3"

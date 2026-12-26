@@ -1531,7 +1531,12 @@ impl<'a> ConfigGraph<'a> {
             };
 
             let instance = self.connector_instance_graph(&conn_iri, &type_iri, &resolved_fields)?;
-            if let Err(violations) = validator.validate(intent, &type_iri, &instance) {
+            // The instance has the secrets, and shacl_rust logs the values it checks.
+            let checked = tracing::subscriber::with_default(
+                tracing::subscriber::NoSubscriber::default(),
+                || validator.validate(intent, &type_iri, &instance),
+            );
+            if let Err(violations) = checked {
                 let lines: Vec<String> = violations
                     .iter()
                     .enumerate()
