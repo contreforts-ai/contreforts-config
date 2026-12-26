@@ -37,6 +37,7 @@ pub mod config_graph;
 pub mod error;
 pub mod migration;
 mod persistence;
+mod secrets;
 
 pub use config_graph::{
     AgentConfig, CaldavConnectorAuth, CaldavConnectorConfig, ChannelRef,
@@ -67,6 +68,8 @@ use oxigraph::model::{GraphName, Literal, NamedNode, Quad, Term};
 use oxigraph::sparql::{QueryResults, QuerySolution, SparqlEvaluator};
 use oxigraph::store::{LoaderError, SerializerError, StorageError, Store};
 use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
+
+use secrets::{Key, SecretFields, Secrets};
 
 /// The config store's location under the per-user OS data directory.
 ///
@@ -157,6 +160,9 @@ pub const IMPORT_MARK_GRAPH: &str = "https://contreforts.ds-labs.org/data/graph/
 /// `contreforts-core::GraphConfig`'s `GRAPH_STORE_PATH` but with its own name
 /// so the two stores' overrides never collide.
 const CONFIG_STORE_PATH_ENV: &str = "CONFIG_STORE_PATH";
+
+/// Where [`ConfigStore::open_with_secrets`] keeps the secrets, in the datadir.
+const SECRETS_DIR: &str = "secrets";
 
 /// Configuration for `contreforts-config`'s own store (system-independent).
 ///
@@ -332,6 +338,43 @@ pub enum ConfigStoreError {
     #[error("failed to parse the supplied RDF: {0}")]
     RdfParse(#[from] RdfParseError),
 
+    /// The key file of [`ConfigStore::open_with_secrets`] can't be used.
+    #[error("cannot use the key file {path}: {reason}")]
+    SecretsKey { path: PathBuf, reason: String },
+
+    /// The declarations don't say which fields are secret.
+    #[error("cannot tell from the connector declarations which fields are secret: {reason}")]
+    SecretDeclarations { reason: String },
+
+    /// The encrypted secrets can't be opened, read or written.
+    #[error("the secrets in {path}: {reason}")]
+    Secrets { path: PathBuf, reason: String },
+
+    /// The secrets of this datadir are encrypted, and it was opened without their key.
+    #[error(
+        "the secrets of {path} are encrypted: open it with their key file \
+         (ConfigStore::open_with_secrets)"
+    )]
+    SecretsKeyRequired { path: PathBuf },
+
+    /// `secrets` belongs to a configuration that is gone from `store`.
+    #[error(
+        "{path} has secrets but no configuration that uses them: put back the `store` directory \
+         they belong to, or remove `secrets` to start anew"
+    )]
+    SecretsWithoutConfiguration { path: PathBuf },
+
+    /// The configuration points at a secret that is not there, or is another field's.
+    #[error(
+        "the secret <{predicate}> of <{subject}> is not among the encrypted ones: `store` and \
+         `secrets` must come from the same datadir or backup"
+    )]
+    MissingSecret { subject: String, predicate: String },
+
+    /// A field that is not secret was given a value that would be taken for a secret's reference.
+    #[error("a value cannot start with \"urn:contreforts:secret:\"")]
+    ReservedValue,
+
     /// [`ConfigStore::export_turtle`] failed, most often to write its output.
     #[error("cannot export the configuration: {0}")]
     Export(#[from] SerializerError),
@@ -413,6 +456,8 @@ pub struct ConfigStore {
     path: Option<PathBuf>,
     /// See [`Self::lock_writes`].
     writing: Arc<ReentrantMutex<()>>,
+    /// Where the connectors' secrets are, if the store was opened with them.
+    secrets: Option<Arc<Secrets>>,
 }
 
 impl ConfigStore {
@@ -436,8 +481,46 @@ impl ConfigStore {
     /// ([`migration::relabel_singleton_erpnext_connectors`]), refusing with
     /// [`ConfigStoreError::LegacyErpNextLabelTaken`] when that label is already taken. An import
     /// that is refused is not committed, so the files can be edited.
+    ///
+    /// The connectors' secrets are stored in clear; see [`Self::open_with_secrets`]. A datadir that
+    /// was opened with that is refused ([`ConfigStoreError::SecretsKeyRequired`]).
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ConfigStoreError> {
         let path = path.as_ref();
+        if path.join(SECRETS_DIR).exists() {
+            return Err(ConfigStoreError::SecretsKeyRequired {
+                path: path.to_path_buf(),
+            });
+        }
+        Self::open_datadir(path, None)
+    }
+
+    /// As [`Self::open`], with the connectors' secrets encrypted in the datadir's `secrets`
+    /// directory, under the key in `key_file`: exactly 32 random bytes, not readable by everyone.
+    ///
+    /// `declarations` is the Turtle that [`contreforts_declaration::ConnectorValidator::new`] takes
+    /// too. The fields it declares `contreforts:secret true` are the secret ones, as are those of
+    /// the kinds this crate knows when no declaration is in force for them. Saving a connector of a
+    /// declared kind that is not in it is refused, since its secrets would be stored in clear.
+    ///
+    /// Secrets that the store holds in clear move to `secrets`. Its files can keep them after that,
+    /// as they keep replaced ones: see [`Self::backup`].
+    ///
+    /// Without the key file the secrets are lost. **Keep it apart from the datadir's backups.**
+    pub fn open_with_secrets(
+        path: impl AsRef<Path>,
+        key_file: impl AsRef<Path>,
+        declarations: &str,
+    ) -> Result<Self, ConfigStoreError> {
+        // Before anything is created.
+        let fields = SecretFields::from_declarations(declarations)?;
+        let key = Key::read(key_file.as_ref())?;
+        Self::open_datadir(path.as_ref(), Some((key, fields)))
+    }
+
+    fn open_datadir(
+        path: &Path,
+        secrets: Option<(Key, SecretFields)>,
+    ) -> Result<Self, ConfigStoreError> {
         let unusable = |source| ConfigStoreError::Open {
             path: path.to_path_buf(),
             source,
@@ -449,14 +532,30 @@ impl ConfigStore {
             .then(|| Self::read_import(path))
             .transpose()?;
         let store = Store::open(&directory).map_err(|e| unusable(std::io::Error::other(e)))?;
-        let this = Self::over(store, path);
+        let mut this = Self::over(store, path);
 
         let mark = imported_mark();
-        if !this.store.contains(&mark)? {
+        let new = !this.store.contains(&mark)?;
+        if let Some((key, fields)) = secrets {
+            let secrets = Secrets::open(&path.join(SECRETS_DIR), key, fields)?;
+            if new && secrets.in_use()? {
+                return Err(ConfigStoreError::SecretsWithoutConfiguration {
+                    path: path.to_path_buf(),
+                });
+            }
+            secrets.check_and_sweep(&this.configuration()?)?;
+            this.secrets = Some(Arc::new(secrets));
+        } else {
+            secrets::refuse_references(&this.configuration()?, path)?;
+        }
+        if new {
             let mut insert = match import {
                 Some(quads) => quads,
                 None => Self::read_import(path)?,
             };
+            if this.secrets.is_none() {
+                secrets::refuse_references(&insert, path)?;
+            }
             insert.push(mark);
             this.apply(Change {
                 insert,
@@ -465,8 +564,60 @@ impl ConfigStore {
         }
         this.store.clear_graph(&product_graph())?;
         migration::relabel_singleton_erpnext_connectors(&this)?;
+        if let Some(secrets) = &this.secrets {
+            if !secrets.in_use()? {
+                secrets.set_in_use()?;
+            }
+            let clear = secrets.in_clear(this.configuration()?);
+            if !clear.is_empty() {
+                let count = clear.len();
+                this.apply(Change {
+                    remove: clear.clone(),
+                    insert: clear,
+                    ..Change::default()
+                })?;
+                tracing::warn!(path = %path.display(), count, "config store: secrets that were stored in clear are now encrypted, but the files of the store can still hold them: put a backup in its place, as contreforts-config's README says");
+            }
+        }
 
         Ok(this)
+    }
+
+    /// The triples of [`CONFIG_GRAPH`].
+    fn configuration(&self) -> Result<Vec<Quad>, ConfigStoreError> {
+        let graph = NamedNode::new(CONFIG_GRAPH).expect("CONFIG_GRAPH is a valid IRI");
+        let quads = self
+            .store
+            .quads_for_pattern(None, None, None, Some((&graph).into()));
+        Ok(quads.collect::<Result<_, _>>()?)
+    }
+
+    /// `value`, which the graph holds for `subject` and `predicate`, or the secret it stands for.
+    /// The caller holds [`Self::lock_reads`] since before it read `value`.
+    pub(crate) fn reveal(
+        &self,
+        subject: &str,
+        predicate: &str,
+        value: String,
+    ) -> Result<String, ConfigStoreError> {
+        match &self.secrets {
+            Some(secrets) if secrets::is_reference(&value) => {
+                secrets.reveal(subject, predicate, &value)
+            }
+            _ => Ok(value),
+        }
+    }
+
+    /// Keeps a secret from being replaced between reading where it is and reading it.
+    pub(crate) fn lock_reads(&self) -> Option<ReentrantMutexGuard<'_, ()>> {
+        self.secrets.is_some().then(|| self.lock_writes())
+    }
+
+    /// Whether it is known which fields of the declared connector class `class` are secret, or does
+    /// not matter.
+    pub(crate) fn knows_secrets_of(&self, class: &str) -> bool {
+        let secrets = self.secrets.as_ref();
+        secrets.is_none_or(|s| s.fields().declares(class))
     }
 
     fn over(store: Store, path: &Path) -> Self {
@@ -474,6 +625,7 @@ impl ConfigStore {
             store: Arc::new(store),
             path: Some(path.to_path_buf()),
             writing: Arc::default(),
+            secrets: None,
         }
     }
 
@@ -522,6 +674,25 @@ impl ConfigStore {
     /// that fails part way can also show only after a restart.
     pub(crate) fn apply(&self, change: Change) -> Result<(), ConfigStoreError> {
         let _writing = self.lock_writes();
+        let Some(secrets) = &self.secrets else {
+            return self.commit(&change);
+        };
+        let sealed = secrets.seal(change, |quad| {
+            let held = self.store.quads_for_pattern(
+                Some((&quad.subject).into()),
+                Some((&quad.predicate).into()),
+                None,
+                Some((&quad.graph_name).into()),
+            );
+            Ok(held.collect::<Result<_, _>>()?)
+        })?;
+        // After an error the graph may point at the old secrets or the new ones: both stay.
+        self.commit(&sealed.change)?;
+        secrets.made(&sealed);
+        Ok(())
+    }
+
+    fn commit(&self, change: &Change) -> Result<(), ConfigStoreError> {
         let mut transaction = self.store.start_transaction()?;
         for graph in &change.clear {
             transaction.clear_graph(graph)?;
@@ -539,10 +710,11 @@ impl ConfigStore {
     /// Copies what the store holds now to the new datadir `path`, which [`Self::open`] can then
     /// open. It works while the store is in use, and refuses a `path` that already holds one.
     ///
-    /// The copy holds the connectors' secrets, in clear, as the store does, but none that were
-    /// replaced or removed. The files of the live store can keep those for as long as it lives. To
-    /// get rid of them: take a backup once nothing writes any more, stop the program, delete
-    /// `<datadir>/store` and move the backup's `store` directory there.
+    /// The copy holds the connectors' secrets as the store does, in clear or encrypted with the same
+    /// key, but none that were replaced or removed. The files of the live store can keep those for
+    /// as long as it lives. To get rid of them: take a backup once nothing writes any more, stop the
+    /// program, delete `<datadir>/store`, and `<datadir>/secrets` if there is one, and move those of
+    /// the backup there.
     pub fn backup(&self, path: impl AsRef<Path>) -> Result<(), ConfigStoreError> {
         let path = path.as_ref();
         let unusable = |path: &Path, source| ConfigStoreError::Open {
@@ -551,10 +723,14 @@ impl ConfigStore {
         };
         std::fs::create_dir_all(path).map_err(|e| unusable(path, e))?;
         let directory = path.join("store");
-        if directory.exists() {
-            let taken = std::io::ErrorKind::AlreadyExists.into();
-            return Err(unusable(&directory, taken));
+        for directory in [&directory, &path.join(SECRETS_DIR)] {
+            if directory.exists() {
+                let taken = std::io::ErrorKind::AlreadyExists.into();
+                return Err(unusable(directory, taken));
+            }
         }
+        // The two copies must be of one moment.
+        let _reading = self.lock_reads();
         // Written beside, then renamed: a copy that is cut off is not taken for a backup.
         let partial = path.join("store.partial");
         std::fs::create_dir(&partial).map_err(|e| unusable(&partial, e))?;
@@ -562,6 +738,23 @@ impl ConfigStore {
             let _ = std::fs::remove_dir_all(&partial);
             return Err(error);
         }
+        if let Some(secrets) = &self.secrets {
+            let partial_secrets = path.join("secrets.partial");
+            let directory = path.join(SECRETS_DIR);
+            let copied = std::fs::create_dir(&partial_secrets)
+                .map_err(|e| unusable(&partial_secrets, e))
+                .and_then(|()| secrets.copy_to(&partial_secrets))
+                .and_then(|()| {
+                    std::fs::rename(&partial_secrets, &directory)
+                        .map_err(|e| unusable(&directory, e))
+                });
+            if let Err(error) = copied {
+                let _ = std::fs::remove_dir_all(&partial_secrets);
+                let _ = std::fs::remove_dir_all(&partial);
+                return Err(error);
+            }
+        }
+        // Last: without `store`, `secrets` alone is refused.
         std::fs::rename(&partial, &directory).map_err(|e| unusable(&directory, e))
     }
 
@@ -578,8 +771,8 @@ impl ConfigStore {
         Ok(copy.flush()?)
     }
 
-    /// Writes [`CONFIG_GRAPH`] as Turtle, to read or compare it. It holds the connectors' secrets,
-    /// in clear.
+    /// Writes [`CONFIG_GRAPH`] as Turtle, to read or compare it. It holds the connectors' secrets in
+    /// clear, unless they are encrypted: it then only says where they are, and can't be imported.
     pub fn export_turtle(&self, output: impl Write) -> Result<(), ConfigStoreError> {
         let graph = NamedNode::new(CONFIG_GRAPH).expect("CONFIG_GRAPH is a valid IRI");
         self.store
