@@ -7,8 +7,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use contreforts_core::namespaces::{CONFIG_GRAPH, CORE_NS, RDF};
-use oxigraph::io::{RdfFormat, RdfParser};
-use oxigraph::model::{GraphName, NamedNode, NamedOrBlankNode, Quad, Term};
+use contreforts_oxdb::io::{RdfFormat, RdfParser};
+use contreforts_oxdb::model::{GraphName, NamedNode, NamedOrBlankNode, Quad, Term};
 
 use crate::{ConfigStoreError, IMPORTED_ONTOLOGY_GRAPH_PREFIX};
 

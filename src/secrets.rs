@@ -1,10 +1,10 @@
 //! The connectors' secrets, encrypted beside the store.
 //!
 //! With them ([`crate::ConfigStore::open_with_secrets`]) the graph never holds a secret: its
-//! triple points at an entry of an [oxnative](https://github.com/ds-labs-org/oxnative) vault, in
-//! the datadir's `secrets` directory. Values are sealed with XChaCha20-Poly1305 under the 32 bytes
-//! of a key file. An entry says which subject and predicate it belongs to, so that pointing another
-//! triple at it gives nothing.
+//! triple points at an entry of a second store, in the datadir's `secrets` directory: a
+//! contreforts-oxdb vault, encrypted as a whole under the 32 bytes of a key file. An entry is a graph
+//! of its own, which holds the triple as it would be without encryption. So pointing another triple
+//! at it gives nothing.
 //!
 //! The two directories can't change in one step. So a new secret is on disk before the graph points
 //! at it, and an old one is deleted after the graph has stopped pointing at it: whenever the program
@@ -15,25 +15,20 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use contreforts_core::namespaces::{CONFIG_GRAPH, CORE_NS};
-use oxigraph::io::{RdfFormat, RdfParser};
-use oxigraph::model::{
-    BlankNode, Graph, GraphName, NamedNode, NamedNodeRef, Quad, Term, TermRef, Triple,
+use contreforts_oxdb::io::{RdfFormat, RdfParser};
+use contreforts_oxdb::model::{
+    BlankNode, Graph, GraphName, GraphNameRef, Literal, NamedNode, NamedNodeRef, NamedOrBlankNode,
+    Quad, Term, TermRef, Triple,
 };
-use oxnative::{ColumnFamily, ColumnFamilyDefinition, Db, DbOptions, VaultKey, VaultOptions};
+use contreforts_oxdb::{StorageError, Store, VaultKey, VaultPolicy};
 use zeroize::Zeroizing;
 
 use crate::{Change, ConfigStoreError};
 
 /// What the graph holds in place of a secret: this and the id of its entry.
 const REFERENCE: &str = "urn:contreforts:secret:";
-const SECRETS_CF: &str = "secrets";
-/// Start of an entry's key; its id follows.
-const ENTRY: &[u8] = b"secret\0";
-/// Set once the store beside is known to hold a configuration.
-const IN_USE: &[u8] = b"in-use";
-/// First byte of an entry: the subject and the predicate follow, each after its length (4 bytes, big
-/// endian), then the secret.
-const ENTRY_V1: u8 = 1;
+/// The empty graph that is there once the store beside is known to hold a configuration.
+const IN_USE: NamedNodeRef<'_> = NamedNodeRef::new_unchecked("urn:contreforts:secrets-in-use");
 
 /// The secret fields of the connector kinds this crate knows, when no declaration is in force for
 /// the kind: they are then stored under `CORE_NS`.
@@ -171,8 +166,7 @@ impl Key {
 
 /// The vault, and which fields go there.
 pub(crate) struct Secrets {
-    db: Db,
-    cf: ColumnFamily,
+    store: Store,
     key: Key,
     fields: SecretFields,
     path: PathBuf,
@@ -190,10 +184,11 @@ impl Secrets {
         key: Key,
         fields: SecretFields,
     ) -> Result<Self, ConfigStoreError> {
-        let (db, cf) = open_vault(path, &key)?;
+        let vault_key = VaultKey::new(*key.0);
+        let store = Store::open_with_vault(path, &vault_key, &VaultPolicy::everything())
+            .map_err(|e| vault_error(path, e))?;
         Ok(Self {
-            db,
-            cf,
+            store,
             key,
             fields,
             path: path.to_path_buf(),
@@ -210,15 +205,14 @@ impl Secrets {
 
     /// Whether the store beside once held a configuration that may point here.
     pub(crate) fn in_use(&self) -> Result<bool, ConfigStoreError> {
-        self.db
-            .contains_key(&self.cf, IN_USE)
+        self.store
+            .contains_named_graph(IN_USE)
             .map_err(|e| self.error(e))
     }
 
     pub(crate) fn set_in_use(&self) -> Result<(), ConfigStoreError> {
-        let written = self.db.insert(&self.cf, IN_USE, b"");
-        written
-            .and_then(|()| self.db.flush())
+        self.store
+            .insert_named_graph(IN_USE)
             .map_err(|e| self.error(e))
     }
 
@@ -269,11 +263,17 @@ impl Secrets {
                 continue;
             };
             let id = BlankNode::default().into_string();
-            entries.push((id.clone(), encode(quad, &secret)));
-            quad.object = NamedNode::new_unchecked(format!("{REFERENCE}{id}")).into();
+            let pointer = pointer(&id);
+            entries.push(Quad::new(
+                quad.subject.clone(),
+                quad.predicate.clone(),
+                Literal::new_simple_literal(secret.as_str()),
+                pointer.clone(),
+            ));
+            quad.object = pointer.into();
         }
         if !entries.is_empty() {
-            self.write(&entries).map_err(|e| self.error(e))?;
+            self.store.extend(entries).map_err(|e| self.error(e))?;
         }
         let replaced = change
             .remove
@@ -286,24 +286,14 @@ impl Secrets {
         Ok(Sealed { change, replaced })
     }
 
-    fn write(&self, entries: &[(String, Zeroizing<Vec<u8>>)]) -> Result<(), oxnative::KvError> {
-        let mut transaction = self.db.start_transaction()?;
-        for (id, entry) in entries {
-            transaction.insert(&self.cf, &entry_key(id), entry);
-        }
-        transaction.commit()?;
-        self.db.flush()
-    }
-
     /// Deletes the entries `ids`. One that stays does no harm: the next start deletes it.
     fn forget(&self, ids: &[String]) {
-        let delete = || {
-            let mut transaction = self.db.start_transaction()?;
+        let delete = || -> Result<(), StorageError> {
+            let mut transaction = self.store.start_transaction()?;
             for id in ids {
-                transaction.remove(&self.cf, &entry_key(id));
+                transaction.remove_named_graph(&pointer(id))?;
             }
-            transaction.commit()?;
-            self.db.flush()
+            transaction.commit()
         };
         if ids.is_empty() {
             return;
@@ -331,10 +321,10 @@ impl Secrets {
         };
         let id = value.strip_prefix(REFERENCE).ok_or_else(missing)?;
         let entry = self.entry(id)?.ok_or_else(missing)?;
-        match decode(&entry) {
-            Some((s, p, secret)) if s == subject && p == predicate => Ok(secret.to_string()),
-            _ => Err(missing()),
+        if crate::secrets::subject(&entry) != subject || entry.predicate.as_str() != predicate {
+            return Err(missing());
         }
+        Ok(text(&entry.object).to_string())
     }
 
     /// Checks that every reference in `quads` leads to its secret, then deletes the entries that
@@ -362,13 +352,9 @@ impl Secrets {
     /// Copies what is in the vault now to a new one at `path`, with the same key.
     pub(crate) fn copy_to(&self, path: &Path) -> Result<(), ConfigStoreError> {
         let copy = Self::open(path, Key(self.key.0.clone()), SecretFields::default())?;
-        let mut entries = Vec::new();
-        for id in self.ids()? {
-            if let Some(entry) = self.entry(&id)? {
-                entries.push((id, entry));
-            }
-        }
-        copy.write(&entries).map_err(|e| copy.error(e))?;
+        let entries = self.store.iter().collect::<Result<Vec<_>, _>>();
+        let entries = entries.map_err(|e| self.error(e))?;
+        copy.store.extend(entries).map_err(|e| copy.error(e))?;
         copy.set_in_use()
     }
 
@@ -377,22 +363,26 @@ impl Secrets {
     }
 
     fn ids(&self) -> Result<Vec<String>, ConfigStoreError> {
-        let snapshot = self.db.snapshot();
-        let mut iter = snapshot.scan_prefix(&self.cf, ENTRY);
         let mut ids = Vec::new();
-        while let Some(key) = iter.key() {
-            let id = std::str::from_utf8(&key[ENTRY.len()..]).map_err(|e| self.error(e))?;
-            ids.push(id.to_string());
-            iter.next();
+        for graph in self.store.named_graphs() {
+            if let NamedOrBlankNode::NamedNode(graph) = graph.map_err(|e| self.error(e))?
+                && let Some(id) = graph.as_str().strip_prefix(REFERENCE)
+            {
+                ids.push(id.to_string());
+            }
         }
-        iter.status().map_err(|e| self.error(e))?;
         Ok(ids)
     }
 
-    fn entry(&self, id: &str) -> Result<Option<Zeroizing<Vec<u8>>>, ConfigStoreError> {
-        let entry = self.db.get(&self.cf, &entry_key(id));
-        let entry = entry.map_err(|e| self.error(e))?;
-        Ok(entry.map(|e| Zeroizing::new(Vec::from(e))))
+    /// The triple that the entry `id` keeps.
+    fn entry(&self, id: &str) -> Result<Option<Quad>, ConfigStoreError> {
+        let graph = pointer(id);
+        let graph = GraphNameRef::from(&graph);
+        self.store
+            .quads_for_pattern(None, None, None, Some(graph))
+            .next()
+            .transpose()
+            .map_err(|e| self.error(e))
     }
 
     /// The secret of the entry `id`, if there is one and it belongs to `quad`.
@@ -401,12 +391,10 @@ impl Secrets {
         id: &str,
         quad: &Quad,
     ) -> Result<Option<Zeroizing<String>>, ConfigStoreError> {
-        let Some(entry) = self.entry(id)? else {
-            return Ok(None);
-        };
-        Ok(decode(&entry)
-            .filter(|(s, p, _)| *s == subject(quad) && *p == quad.predicate.as_str())
-            .map(|(_, _, secret)| Zeroizing::new(secret.to_string())))
+        Ok(self
+            .entry(id)?
+            .filter(|e| e.subject == quad.subject && e.predicate == quad.predicate)
+            .map(|e| Zeroizing::new(text(&e.object).to_string())))
     }
 
     /// The secret `quad` points at.
@@ -426,26 +414,9 @@ pub(crate) fn refuse_references(quads: &[Quad], path: &Path) -> Result<(), Confi
     Ok(())
 }
 
-fn open_vault(path: &Path, key: &Key) -> Result<(Db, ColumnFamily), ConfigStoreError> {
-    let error = |e: oxnative::KvError| vault_error(path, e);
-    let db = Db::open_read_write_with_vault(
-        path,
-        vec![ColumnFamilyDefinition {
-            name: SECRETS_CF,
-            use_iter: true,
-            min_prefix_size: 0,
-            unordered_writes: false,
-        }],
-        DbOptions::default(),
-        VaultOptions {
-            key: VaultKey::new(*key.0),
-            vault_column_families: vec![SECRETS_CF],
-            authenticated_column_families: Vec::new(),
-        },
-    )
-    .map_err(error)?;
-    let cf = db.column_family(SECRETS_CF).map_err(error)?;
-    Ok((db, cf))
+/// The name of the entry `id`, which the graph holds in place of the secret.
+fn pointer(id: &str) -> NamedNode {
+    NamedNode::new_unchecked(format!("{REFERENCE}{id}"))
 }
 
 fn vault_error(path: &Path, reason: impl ToString) -> ConfigStoreError {
@@ -468,8 +439,8 @@ fn in_config_graph(quad: &Quad) -> bool {
 
 fn subject(quad: &Quad) -> &str {
     match &quad.subject {
-        oxigraph::model::NamedOrBlankNode::NamedNode(n) => n.as_str(),
-        oxigraph::model::NamedOrBlankNode::BlankNode(b) => b.as_str(),
+        NamedOrBlankNode::NamedNode(n) => n.as_str(),
+        NamedOrBlankNode::BlankNode(b) => b.as_str(),
     }
 }
 
@@ -482,38 +453,4 @@ fn text(term: &Term) -> &str {
         #[allow(unreachable_patterns)]
         _ => "",
     }
-}
-
-fn entry_key(id: &str) -> Vec<u8> {
-    [ENTRY, id.as_bytes()].concat()
-}
-
-fn encode(quad: &Quad, secret: &str) -> Zeroizing<Vec<u8>> {
-    let (subject, predicate) = (subject(quad), quad.predicate.as_str());
-    // The exact size: a buffer that grew would leave copies behind.
-    let size = 9 + subject.len() + predicate.len() + secret.len();
-    let mut entry = Zeroizing::new(Vec::with_capacity(size));
-    entry.push(ENTRY_V1);
-    for part in [subject, predicate] {
-        let length = u32::try_from(part.len()).expect("an IRI is shorter than 4 GiB");
-        entry.extend_from_slice(&length.to_be_bytes());
-        entry.extend_from_slice(part.as_bytes());
-    }
-    entry.extend_from_slice(secret.as_bytes());
-    entry
-}
-
-fn decode(entry: &[u8]) -> Option<(&str, &str, &str)> {
-    fn part(bytes: &[u8]) -> Option<(&str, &[u8])> {
-        let (length, rest) = bytes.split_first_chunk::<4>()?;
-        let length = usize::try_from(u32::from_be_bytes(*length)).ok()?;
-        let (part, rest) = rest.split_at_checked(length)?;
-        Some((std::str::from_utf8(part).ok()?, rest))
-    }
-    let (&ENTRY_V1, rest) = entry.split_first()? else {
-        return None;
-    };
-    let (subject, rest) = part(rest)?;
-    let (predicate, rest) = part(rest)?;
-    Some((subject, predicate, std::str::from_utf8(rest).ok()?))
 }

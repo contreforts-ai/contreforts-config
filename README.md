@@ -18,28 +18,25 @@ the host itself, which needs no company. The methods that take a declared kind a
 
 ## Building
 
-The storage is [oxnative](https://github.com/ds-labs-org/oxnative), which only the contreforts-ai
-fork of Oxigraph has. Cargo reads patches from the root of the workspace, so the workspace that
-builds this crate must have, all at the same revision:
+The storage is [contreforts-oxdb](https://github.com/contreforts-ai/contreforts-oxdb), which the
+workspace that builds this crate must name:
 
 ```toml
-[patch.crates-io]
-oxigraph = { git = "https://github.com/contreforts-ai/oxigraph", rev = "b2075887" }
-oxrdf = { git = "https://github.com/contreforts-ai/oxigraph", rev = "b2075887" }
-oxttl = { git = "https://github.com/contreforts-ai/oxigraph", rev = "b2075887" }
-spargebra = { git = "https://github.com/contreforts-ai/oxigraph", rev = "b2075887" }
+[workspace.dependencies]
+contreforts-oxdb = { git = "https://github.com/contreforts-ai/contreforts-oxdb", rev = "b6dc55ea" }
 ```
 
-It needs Rust 1.90, and no C++ toolchain.
+It needs Rust 1.89, and no C++ toolchain. A program that lets others write to its stores should also
+enable the feature `keyed-hash` of contreforts-oxdb. The stores it writes then can't be opened without
+that feature.
 
 ## Storage
 
 The datadir holds the store in `store/`. One process at a time can open it; a second one is
 refused. A record is saved as a whole or not at all, and is on disk when the call returns.
 
-If writing to disk fails (a full disk, say), the call returns an error, but that does not say that
-nothing changed: the change can be visible until the program stops and be gone after that, or
-appear only after a restart. Restart once the disk is fixed, and check.
+If writing to disk fails (a full disk, say), the call returns an error and readers don't see the
+change, but it can be there after a restart. Restart once the disk is fixed, and check.
 
 The writing methods of one store take turns. Writes through `ConfigStore::inner()` do not.
 
@@ -68,28 +65,28 @@ getters return the secrets as before.
   those of the kinds this crate knows are. A connector whose declaration is not in this Turtle is
   refused.
 - **Turning it on** encrypts, at the first start, the secrets that the store holds in clear, or that
-  it imports from Turtle files. The old files, backups and exports still hold them: follow the steps
-  below. There is no turning it off, nor going back to an earlier version of this crate: `open`
+  it imports from Turtle files. Turtle files, backups and exports of before still hold them: delete
+  those. There is no turning it off, nor going back to an earlier version of this crate: `open`
   refuses the datadir.
 - **`store` and `secrets` belong together.** A start with two that don't match is refused if a
   secret is missing, and deletes the secrets that `store` doesn't use otherwise.
 - Writes through `ConfigStore::inner()` are not encrypted until the next start.
 
-Encrypted or not, a backup holds only the current secrets, while the files of the live store can keep
-a replaced or removed one for as long as the store lives. To get rid of them:
-
-1. stop whatever writes to the configuration;
-2. have the program call `ConfigStore::backup("<backup>")`;
-3. stop the program;
-4. delete the directory `<datadir>/store`, and `<datadir>/secrets` if there is one, and move those of
-   `<backup>` there;
-5. start the program.
-
-This deletes the old files; it does not overwrite the disk blocks they used. Older backups and
-Turtle files of an earlier version keep what they held.
+Encrypted or not, a backup holds only the current secrets. A replaced or removed one leaves the files
+of the live store within one day, or at the next start if the program is stopped meanwhile. This
+deletes files; it does not overwrite the disk blocks they used. Older backups and Turtle files of an
+earlier version keep what they held.
 
 ### Coming from an earlier version
 
+- **A store on oxnative** (before 2026-12-28): refused. Convert it once with the program stopped,
+  using the tool of contreforts-oxdb, then use the new datadir. The old one is left as it is:
+
+  ```sh
+  contreforts-oxdb-convert config <datadir> <new datadir> --key <key file>
+  ```
+
+  Without encrypted secrets, leave `--key` out.
 - **Turtle files** (`config_graph.ttl`, `ontologies/`): the first start imports them, from their
   newest readable backup if they are damaged. They are left as they are and never read again. Going
   back to the earlier version finds the configuration as it was that day; delete them once you no

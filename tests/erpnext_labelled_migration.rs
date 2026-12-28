@@ -15,7 +15,7 @@ use contreforts_config::{
     CompanyConfig, ConfigGraph, ConfigStore, PennylaneConnectorConfig, all_connector_kinds,
 };
 use contreforts_declaration::{ConnectorDeclarations, ConnectorValidator};
-use oxigraph::model::{GraphName, Literal, NamedNode, Quad, Term};
+use contreforts_oxdb::model::{GraphName, Literal, NamedNode, Quad, Term};
 
 const CONFIG_GRAPH: &str = "https://contreforts.ds-labs.org/data/graph/config";
 const COMPANY: &str = "https://contreforts.ds-labs.org/data/company/acme";
@@ -108,7 +108,7 @@ fn quads_naming(store: &ConfigStore, iri: &str) -> Vec<Quad> {
         .expect("read")
         .into_iter()
         .filter(|q| {
-            matches!(&q.subject, oxigraph::model::NamedOrBlankNode::NamedNode(s) if s.as_str() == iri)
+            matches!(&q.subject, contreforts_oxdb::model::NamedOrBlankNode::NamedNode(s) if s.as_str() == iri)
                 || matches!(&q.object, Term::NamedNode(o) if o.as_str() == iri)
         })
         .collect()

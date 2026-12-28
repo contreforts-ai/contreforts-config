@@ -4,7 +4,7 @@
 //! different datadirs never observe each other's data.
 
 use contreforts_config::ConfigStore;
-use oxigraph::model::{GraphName, NamedNode, Quad, Term};
+use contreforts_oxdb::model::{GraphName, NamedNode, Quad, Term};
 
 #[test]
 fn open_at_unusable_path_returns_a_named_error_not_a_panic() {

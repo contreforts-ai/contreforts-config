@@ -1,6 +1,6 @@
 //! Changes to stored data that [`ConfigStore::open`] makes for a newer version of this crate.
 
-use oxigraph::model::{GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term};
+use contreforts_oxdb::model::{GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term};
 use tracing::info;
 
 use contreforts_core::namespaces::{CONFIG_GRAPH, DATA_NS, RDF};

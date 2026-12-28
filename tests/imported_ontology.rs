@@ -31,8 +31,8 @@ use contreforts_config::{
 };
 use contreforts_core::namespaces::{CONFIG_GRAPH, CORE_NS, DATA_NS, RDF};
 use contreforts_declaration::ConnectorDeclarations;
-use oxigraph::io::RdfFormat;
-use oxigraph::model::{GraphName, Literal, NamedNode, Quad, Term};
+use contreforts_oxdb::io::RdfFormat;
+use contreforts_oxdb::model::{GraphName, Literal, NamedNode, Quad, Term};
 
 fn store() -> (tempfile::TempDir, ConfigStore) {
     let dir = tempfile::tempdir().expect("tempdir");

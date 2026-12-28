@@ -90,23 +90,3 @@ fn a_backup_holds_no_replaced_secret() {
     assert!(on_disk(&copy, CURRENT), "the search finds what is there");
     assert!(!on_disk(&copy, REPLACED));
 }
-
-/// How the README says to get rid of old secrets.
-#[test]
-fn a_backup_put_in_place_of_the_store_drops_the_old_secrets() {
-    let dir = tempfile::tempdir().unwrap();
-    let live = dir.path().join("live");
-    let store = with_acme(&live);
-    save_token(&store, REPLACED);
-    save_token(&store, CURRENT);
-    let copy = dir.path().join("copy");
-    store.backup(&copy).unwrap();
-    drop(store);
-    assert!(on_disk(&live, REPLACED), "the live store keeps it");
-    std::fs::remove_dir_all(live.join("store")).unwrap();
-    std::fs::rename(copy.join("store"), live.join("store")).unwrap();
-    assert!(!on_disk(&live, REPLACED));
-    let store = ConfigStore::open(&live).unwrap();
-    assert_eq!(companies(&store), 1);
-    assert!(on_disk(&live, CURRENT));
-}

@@ -10,7 +10,7 @@ use contreforts_config::{
     ForgejoConnectorConfig, Scope, all_connector_kinds, register_connector_kind,
 };
 use contreforts_declaration::{ConnectorDeclarations, ConnectorValidator};
-use oxigraph::model::{Literal, NamedNode, Term};
+use contreforts_oxdb::model::{Literal, NamedNode, Term};
 
 const SHAPES: &str = r#"
 @prefix xsd:         <http://www.w3.org/2001/XMLSchema#> .
@@ -263,14 +263,8 @@ fn secrets_stored_in_clear_are_encrypted_at_the_next_start() {
     let store = place.open();
     assert_eq!(token(&store), NEW);
     pointer(&store);
-    // The old files keep it until a backup takes their place, as the README says.
-    let copy = place.dir.path().join("copy");
-    store.backup(&copy).unwrap();
+    // Its files were written again without them.
     drop(store);
-    for part in ["store", "secrets"] {
-        std::fs::remove_dir_all(place.data().join(part)).unwrap();
-        std::fs::rename(copy.join(part), place.data().join(part)).unwrap();
-    }
     assert!(!on_disk(&place.data(), NEW));
     assert_eq!(token(&place.open()), NEW);
 }
@@ -406,7 +400,6 @@ fn a_secret_belongs_to_its_field() {
         ))
         .unwrap();
     assert!(graph(&store).get_forgejo_connector("acme", "main").is_err());
-    store.inner().flush().unwrap();
     drop(store);
     assert!(matches!(
         place.at(&place.data()),

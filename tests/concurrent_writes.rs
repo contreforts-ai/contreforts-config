@@ -1,5 +1,4 @@
-//! oxnative does not detect conflicting transactions: a method that reads, then writes, must keep
-//! other writers out in between.
+//! A method that reads, then writes, must keep other writers out in between.
 
 use std::collections::BTreeMap;
 use std::sync::Barrier;
