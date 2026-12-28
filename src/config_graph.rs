@@ -44,8 +44,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use oxigraph::io::RdfFormat;
-use oxigraph::model::*;
+use contreforts_oxdb::io::RdfFormat;
+use contreforts_oxdb::model::*;
 use serde::{Deserialize, Serialize};
 
 use contreforts_core::namespaces::{self, CONFIG_GRAPH, CORE_NS, RDF};

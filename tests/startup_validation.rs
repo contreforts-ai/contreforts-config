@@ -28,7 +28,7 @@ use contreforts_config::{
 };
 use contreforts_core::namespaces::{CONFIG_GRAPH, CORE_NS};
 use contreforts_declaration::ConnectorDeclarations;
-use oxigraph::model::{GraphName, Literal, NamedNode, Term};
+use contreforts_oxdb::model::{GraphName, Literal, NamedNode, Term};
 
 fn store() -> (tempfile::TempDir, ConfigStore) {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -144,7 +144,7 @@ fn validate_startup_catches_a_kb_graph_corrupted_via_the_raw_store() {
         .expect("removing the original graphIri literal succeeds");
     store
         .inner()
-        .insert(&oxigraph::model::Quad::new(
+        .insert(&contreforts_oxdb::model::Quad::new(
             kb_node.clone(),
             graph_pred.clone(),
             Term::Literal(Literal::new_simple_literal(&corrupted_graph)),
@@ -233,7 +233,7 @@ fn validate_startup_catches_a_target_kb_link_corrupted_to_a_graph_iri_via_the_ra
         .expect("removing the original label literal succeeds");
     store
         .inner()
-        .insert(&oxigraph::model::Quad::new(
+        .insert(&contreforts_oxdb::model::Quad::new(
             conn_node,
             target_pred,
             Term::Literal(Literal::new_simple_literal(&kb_graph)),
@@ -305,7 +305,7 @@ fn validate_startup_catches_an_agent_knowledge_base_label_corrupted_to_a_graph_i
         .expect("removing the original label literal succeeds");
     store
         .inner()
-        .insert(&oxigraph::model::Quad::new(
+        .insert(&contreforts_oxdb::model::Quad::new(
             agent_node,
             uses_kb_pred,
             Term::Literal(Literal::new_simple_literal(&kb_graph)),

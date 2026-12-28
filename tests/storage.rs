@@ -1,4 +1,4 @@
-//! What `ConfigStore` keeps on disk: an oxnative store under `<datadir>/store`, written in
+//! What `ConfigStore` keeps on disk: a contreforts-oxdb store under `<datadir>/store`, written in
 //! transactions and held by one process, into which the Turtle files of an earlier version are
 //! imported once.
 
@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use contreforts_config::{CompanyConfig, ConfigGraph, ConfigStore, ForgejoConnectorConfig};
 use contreforts_declaration::ConnectorDeclarations;
-use oxigraph::model::{GraphName, NamedNode, Quad, Term};
+use contreforts_oxdb::model::{GraphName, NamedNode, Quad, Term};
 
 const CONFIG_GRAPH: &str = "https://contreforts.ds-labs.org/data/graph/config";
 const CORE: &str = "https://contreforts.ds-labs.org/ontologies/core#";
@@ -187,8 +187,30 @@ fn a_rocksdb_datadir_stays_refused_after_a_failed_import() {
 fn a_store_without_an_import_does_not_hide_a_rocksdb_store() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path().join("CURRENT"), "MANIFEST-000004\n");
-    drop(oxigraph::store::Store::open(dir.path().join("store")).unwrap());
+    drop(contreforts_oxdb::Store::open(dir.path().join("store")).unwrap());
     assert!(refused(dir.path()).contains("RocksDB"));
+}
+
+/// Written by an earlier version: opened as if it were new, it would look like an empty
+/// configuration.
+#[test]
+fn an_oxnative_datadir_is_refused_and_left_as_it_is() {
+    for directory in ["store", "secrets"] {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path().join(directory).join("OXNATIVE"), "oxnative 1\n");
+        let error = refused(dir.path());
+        assert!(error.contains("contreforts-oxdb-convert"), "{error}");
+        let key = dir.path().join("key");
+        write(key.clone(), &"k".repeat(32));
+        std::fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        assert!(matches!(
+            ConfigStore::open_with_secrets(dir.path(), &key, ""),
+            Err(contreforts_config::ConfigStoreError::OxnativeDatadir { .. })
+        ));
+        let left = std::fs::read_dir(dir.path().join(directory)).unwrap();
+        assert_eq!(left.count(), 1, "nothing was created");
+    }
 }
 
 /// What a dump that failed or is still running leaves.

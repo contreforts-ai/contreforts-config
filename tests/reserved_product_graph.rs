@@ -22,7 +22,7 @@
 //! Sanctioned compile-error RED, same as this crate's other new D5/D6 files.
 
 use contreforts_config::{ConfigStore, PRODUCT_GRAPH};
-use oxigraph::model::{GraphName, Literal, NamedNode, Quad, Term};
+use contreforts_oxdb::model::{GraphName, Literal, NamedNode, Quad, Term};
 
 fn store() -> (tempfile::TempDir, ConfigStore) {
     let dir = tempfile::tempdir().expect("tempdir");

@@ -31,7 +31,7 @@ use contreforts_config::{
 };
 use contreforts_core::namespaces::{self, CONFIG_GRAPH, CORE_NS, RDF};
 use contreforts_declaration::{ConnectorDeclarations, ConnectorValidator};
-use oxigraph::model::{GraphName, Literal, NamedNode, Quad, Term};
+use contreforts_oxdb::model::{GraphName, Literal, NamedNode, Quad, Term};
 
 // ── Fixtures: real declarations, reproduced as plain Turtle ─────────────────────────────────
 //

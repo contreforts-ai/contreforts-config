@@ -1,4 +1,4 @@
-//! `contreforts-config` — configuration's own Oxigraph store and datadir,
+//! `contreforts-config` — configuration's own graph store and datadir,
 //! separate from `contreforts-kg`'s knowledge-graph store.
 //!
 //! See contreforts/contreforts-workspace#18 for the design this crate exists to satisfy, and
@@ -63,10 +63,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use contreforts_core::namespaces::{CONFIG_GRAPH, CORE_NS};
-use oxigraph::io::{RdfFormat, RdfParseError, RdfParser};
-use oxigraph::model::{GraphName, Literal, NamedNode, Quad, Term};
-use oxigraph::sparql::{QueryResults, QuerySolution, SparqlEvaluator};
-use oxigraph::store::{LoaderError, SerializerError, StorageError, Store};
+use contreforts_oxdb::io::{RdfFormat, RdfParseError, RdfParser};
+use contreforts_oxdb::model::{GraphName, Literal, NamedNode, Quad, Term};
+use contreforts_oxdb::spareval::{QueryEvaluationError, QueryResults};
+use contreforts_oxdb::spargebra::SparqlSyntaxError;
+use contreforts_oxdb::{LoaderError, QueryError, SerializerError, StorageError, Store};
 use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 
 use secrets::{Key, SecretFields, Secrets};
@@ -274,13 +275,17 @@ pub enum ConfigStoreError {
     /// query that parses and simply matches nothing (`Ok(vec![])`), per that method's own doc
     /// comment.
     #[error("SPARQL syntax error: {0}")]
-    SparqlSyntax(#[from] oxigraph::sparql::SparqlSyntaxError),
+    SparqlSyntax(#[from] SparqlSyntaxError),
 
     /// A `SELECT` handed to [`ConfigStore::select`] parsed but failed during evaluation.
     #[error("SPARQL evaluation error: {0}")]
-    SparqlEvaluation(#[from] oxigraph::sparql::QueryEvaluationError),
+    SparqlEvaluation(#[from] QueryEvaluationError),
 
-    /// The underlying Oxigraph store failed a write (e.g. [`ConfigStore::remove_quad`], or a
+    /// A `SELECT` handed to [`ConfigStore::select`] failed for another reason.
+    #[error("query error: {0}")]
+    Query(QueryError),
+
+    /// The underlying store failed a write (e.g. [`ConfigStore::remove_quad`], or a
     /// direct `ConfigStore::inner()` insert/remove) -- not related to `open`'s own [`Self::Open`]
     /// path-resolution failure above.
     #[error("store error: {0}")]
@@ -390,6 +395,14 @@ pub enum ConfigStoreError {
     )]
     RocksDbDatadir { path: PathBuf },
 
+    /// [`ConfigStore::open`] found a store that an earlier version wrote with oxnative.
+    #[error(
+        "{path} was written by an earlier version, with oxnative. Convert it once with \
+         `contreforts-oxdb-convert config {path} <new datadir>` (plus `--key <key file>` if it has \
+         a `secrets` directory), then use the new datadir. This one is left as it is"
+    )]
+    OxnativeDatadir { path: PathBuf },
+
     /// [`ConfigStore::open`] found an ERPNext instance stored at the old two-segment singleton IRI
     /// `connector/erpnext/{slug}` while `connector/erpnext/{slug}/default`, where it would move
     /// to, already holds an instance. Refused rather than merged: which of the two holds the
@@ -429,6 +442,18 @@ pub(crate) struct Change {
     pub(crate) insert: Vec<Quad>,
 }
 
+/// Refuses the datadir `path` if one of its two stores was written by oxnative, which marks its
+/// directories with this file. Before anything is created there.
+fn refuse_oxnative(path: &Path) -> Result<(), ConfigStoreError> {
+    let marked = |directory| path.join(directory).join("OXNATIVE").exists();
+    if ["store", SECRETS_DIR].into_iter().any(marked) {
+        return Err(ConfigStoreError::OxnativeDatadir {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
 fn product_graph() -> NamedNode {
     NamedNode::new(PRODUCT_GRAPH).expect("PRODUCT_GRAPH is a valid IRI")
 }
@@ -446,7 +471,7 @@ fn imported_mark() -> Quad {
     )
 }
 
-/// Configuration's own persistent Oxigraph store, wrapping an `Arc<Store>` so
+/// Configuration's own persistent graph store, wrapping an `Arc<Store>` so
 /// it can be cloned cheaply and shared across the process, independent of
 /// `contreforts-kg`'s knowledge-graph store.
 #[derive(Clone)]
@@ -461,7 +486,7 @@ pub struct ConfigStore {
 }
 
 impl ConfigStore {
-    /// Open or create the config store in the datadir `path`: an oxnative store in its `store`
+    /// Open or create the config store in the datadir `path`: a contreforts-oxdb store in its `store`
     /// directory, which one process at a time can hold open.
     ///
     /// Returns [`ConfigStoreError::Open`] — never panics, never silently
@@ -472,7 +497,8 @@ impl ConfigStore {
     /// The first time, the Turtle files an earlier version kept in `path` are imported, in one
     /// transaction with the mark that they were; they are left as they are. A datadir older still,
     /// which holds a RocksDB store and from which no configuration is read, is refused
-    /// ([`ConfigStoreError::RocksDbDatadir`]).
+    /// ([`ConfigStoreError::RocksDbDatadir`]), and so is one whose store is on oxnative
+    /// ([`ConfigStoreError::OxnativeDatadir`]).
     ///
     /// [`PRODUCT_GRAPH`] starts empty until a caller reloads it from the binary's own compiled-in
     /// Turtle ([`Self::reload_product_graph`]).
@@ -486,6 +512,7 @@ impl ConfigStore {
     /// was opened with that is refused ([`ConfigStoreError::SecretsKeyRequired`]).
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ConfigStoreError> {
         let path = path.as_ref();
+        refuse_oxnative(path)?;
         if path.join(SECRETS_DIR).exists() {
             return Err(ConfigStoreError::SecretsKeyRequired {
                 path: path.to_path_buf(),
@@ -502,8 +529,8 @@ impl ConfigStore {
     /// the kinds this crate knows when no declaration is in force for them. Saving a connector of a
     /// declared kind that is not in it is refused, since its secrets would be stored in clear.
     ///
-    /// Secrets that the store holds in clear move to `secrets`. Its files can keep them after that,
-    /// as they keep replaced ones: see [`Self::backup`].
+    /// Secrets that the store holds in clear move to `secrets`, and leave the files of `store` before
+    /// this returns.
     ///
     /// Without the key file the secrets are lost. **Keep it apart from the datadir's backups.**
     pub fn open_with_secrets(
@@ -525,6 +552,7 @@ impl ConfigStore {
             path: path.to_path_buf(),
             source,
         };
+        refuse_oxnative(path)?;
         std::fs::create_dir_all(path).map_err(unusable)?;
         let directory = path.join("store");
         // Read before the store is created, so that a refusal leaves the datadir as it was.
@@ -532,6 +560,9 @@ impl ConfigStore {
             .then(|| Self::read_import(path))
             .transpose()?;
         let store = Store::open(&directory).map_err(|e| unusable(std::io::Error::other(e)))?;
+        if let Some(file) = store.stats().rejected_log {
+            tracing::warn!(path = %path.display(), file = %file.display(), "config store: the end of its log could not be read and was put in this file. After a crash it is a change that was never confirmed, and the file can be removed; without one, the disk damaged the last change");
+        }
         let mut this = Self::over(store, path);
 
         let mark = imported_mark();
@@ -576,7 +607,9 @@ impl ConfigStore {
                     insert: clear,
                     ..Change::default()
                 })?;
-                tracing::warn!(path = %path.display(), count, "config store: secrets that were stored in clear are now encrypted, but the files of the store can still hold them: put a backup in its place, as contreforts-config's README says");
+                // Rewrites the files, which would keep them for a day otherwise.
+                this.store.optimize()?;
+                tracing::warn!(path = %path.display(), count, "config store: secrets that were stored in clear are now encrypted; older backups and Turtle files still hold them");
             }
         }
 
@@ -643,7 +676,7 @@ impl ConfigStore {
         }
         tracing::info!(path = %path.display(), triples = quads.len(), "config store: importing the Turtle files of an earlier version");
         // Relabelled in memory: a refusal must come before anything is committed.
-        let staging = Self::over(Store::new()?, path);
+        let staging = Self::over(Store::new(), path);
         staging.apply(Change {
             insert: quads,
             ..Change::default()
@@ -652,16 +685,16 @@ impl ConfigStore {
         Ok(staging.store.iter().collect::<Result<_, _>>()?)
     }
 
-    /// Keeps the other writers of this store out, those of its clones included. oxnative does not
-    /// detect conflicting transactions, so every method that writes holds this from its first read
-    /// to its commit. Reentrant, as such methods call each other.
+    /// Keeps the other writers of this store out, those of its clones included. The store runs
+    /// one transaction at a time, but a method that reads before it writes must not have another one
+    /// in between: it holds this from its first read to its commit. Reentrant, as such methods call
+    /// each other.
     pub(crate) fn lock_writes(&self) -> ReentrantMutexGuard<'_, ()> {
         self.writing.lock()
     }
 
-    /// Borrow the underlying Oxigraph store. What is written through it is sure to be on disk only
-    /// after its `flush`; the methods of this crate that write do it themselves. Writes through it
-    /// also go around the lock those methods share, and can interleave with them.
+    /// Borrow the underlying store. Writes through it go around the lock that the methods of this
+    /// crate share, and can interleave with them.
     pub fn inner(&self) -> &Store {
         &self.store
     }
@@ -669,9 +702,8 @@ impl ConfigStore {
     /// Makes `change` as a whole, or not at all, and returns once it is safely on disk. A reader
     /// sees the store before it or after it.
     ///
-    /// An error does not say that nothing changed. If the flush fails, the change is already
-    /// committed: readers see it until the program stops, and it may be gone after that. A commit
-    /// that fails part way can also show only after a restart.
+    /// After an error readers don't see it, but if it was the disk that failed, it can be there after
+    /// a restart.
     pub(crate) fn apply(&self, change: Change) -> Result<(), ConfigStoreError> {
         let _writing = self.lock_writes();
         let Some(secrets) = &self.secrets else {
@@ -698,13 +730,12 @@ impl ConfigStore {
             transaction.clear_graph(graph)?;
         }
         for quad in &change.remove {
-            transaction.remove(quad);
+            transaction.remove(quad)?;
         }
         for quad in &change.insert {
-            transaction.insert(quad);
+            transaction.insert(quad)?;
         }
-        transaction.commit()?;
-        Ok(self.store.flush()?)
+        Ok(transaction.commit()?)
     }
 
     /// Copies what the store holds now to the new datadir `path`, which [`Self::open`] can then
@@ -712,9 +743,7 @@ impl ConfigStore {
     ///
     /// The copy holds the connectors' secrets as the store does, in clear or encrypted with the same
     /// key, but none that were replaced or removed. The files of the live store can keep those for
-    /// as long as it lives. To get rid of them: take a backup once nothing writes any more, stop the
-    /// program, delete `<datadir>/store`, and `<datadir>/secrets` if there is one, and move those of
-    /// the backup there.
+    /// one day.
     pub fn backup(&self, path: impl AsRef<Path>) -> Result<(), ConfigStoreError> {
         let path = path.as_ref();
         let unusable = |path: &Path, source| ConfigStoreError::Open {
@@ -765,10 +794,9 @@ impl ConfigStore {
         let mut transaction = copy.start_transaction()?;
         // One iterator reads one state of the store.
         for quad in self.store.iter() {
-            transaction.insert(&quad?);
+            transaction.insert(&quad?)?;
         }
-        transaction.commit()?;
-        Ok(copy.flush()?)
+        Ok(transaction.commit()?)
     }
 
     /// Writes [`CONFIG_GRAPH`] as Turtle, to read or compare it. It holds the connectors' secrets in
@@ -804,12 +832,16 @@ impl ConfigStore {
     /// nothing returns `Ok(vec![])`, never an error -- `fetch_connector`'s "no such connector yet"
     /// path depends on being able to tell that apart from a malformed query, which is `Err`.
     pub fn select(&self, sparql: &str) -> Result<Vec<Vec<(String, String)>>, ConfigStoreError> {
-        let prepared = SparqlEvaluator::new().parse_query(sparql)?;
-        match prepared.on_store(&self.store).execute()? {
+        let results = self.store.query(sparql).map_err(|e| match e {
+            QueryError::Syntax(e) => ConfigStoreError::from(e),
+            QueryError::Evaluation(e) => e.into(),
+            e => ConfigStoreError::Query(e),
+        })?;
+        match results {
             QueryResults::Solutions(solutions) => {
                 let mut rows = Vec::new();
                 for solution in solutions {
-                    let solution: QuerySolution = solution?;
+                    let solution = solution?;
                     let mut row = Vec::new();
                     for (var, term) in solution.iter() {
                         let val = match term {
@@ -892,10 +924,11 @@ impl ConfigStore {
     pub fn reload_product_graph(&self, ttl: &str) -> Result<(), ConfigStoreError> {
         let graph = product_graph();
         let _writing = self.lock_writes();
-        self.store.clear_graph(&graph)?;
+        let mut transaction = self.store.start_transaction()?;
+        transaction.clear_graph(&graph)?;
         let parser = RdfParser::from_format(RdfFormat::Turtle).with_default_graph(graph);
-        self.store.load_from_slice(parser, ttl)?;
-        Ok(())
+        transaction.load_from_reader(parser, ttl.as_bytes())?;
+        Ok(transaction.commit()?)
     }
 
     /// Replace `graph`'s entire contents with `data`, parsed as `format`. Returns the number of
@@ -907,12 +940,8 @@ impl ConfigStore {
     /// [`ConfigStoreError::DestructiveReplaceRefused`]).
     ///
     /// **Parse first, write second -- deliberately, and at the cost of one in-memory copy of the
-    /// payload.** `Store::load_from_slice` streams straight into the store, so a payload that goes
-    /// malformed halfway through leaves the graph holding whatever prefix parsed, with the
-    /// previous import already cleared. That is acceptable for [`Self::reload_product_graph`],
-    /// whose source is compiled-in and re-loadable on the next restart; it is not acceptable here,
-    /// where the previous contents are operator-supplied and gone for good. Staging into a
-    /// `Vec<Quad>` buys the property that a rejected import changes nothing at all --
+    /// payload.** The previous contents are operator-supplied: a rejected import must change nothing
+    /// at all, and an empty one must be told from a full one before anything is cleared.
     /// `tests/imported_ontology.rs`'s `a_malformed_payload_leaves_the_previous_import_intact` is
     /// what holds this in place.
     ///
@@ -939,7 +968,7 @@ impl ConfigStore {
 
         // `SliceQuadParser`'s item error type is `RdfSyntaxError`, not `RdfParseError`, so this
         // cannot lean on `?`'s single implicit conversion -- the widening to `RdfParseError` (the
-        // type `ConfigStoreError::RdfParse` carries, chosen to match `oxigraph::io`'s own public
+        // type `ConfigStoreError::RdfParse` carries, chosen to match `contreforts_oxdb::io`'s own public
         // parse error rather than its syntax-only inner half) has to be spelled out.
         let mut quads: Vec<Quad> = Vec::new();
         for parsed in parser.for_slice(data) {

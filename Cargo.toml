@@ -4,13 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Configuration's own Oxigraph store and datadir, separate from contreforts-kg"
+description = "Configuration's own graph store and datadir, separate from contreforts-kg"
 
 [dependencies]
-# The store itself: contreforts-workspace#18's design gives configuration its own Oxigraph
-# runtime, independent of contreforts-kg's. `oxnative` is its storage: pure Rust, no RocksDB and no
-# C++ toolchain. Only the fork has it, so the workspace must patch oxigraph: see README.md.
-oxigraph = { workspace = true, features = ["oxnative"] }
+# The store itself: contreforts-workspace#18's design gives configuration its own graph store,
+# independent of contreforts-kg's. Pure Rust, no RocksDB and no C++ toolchain. `vault` keeps the
+# connectors' secrets encrypted (`src/secrets.rs`).
+contreforts-oxdb = { workspace = true, features = ["vault"] }
 # Named error for an unusable store path (contreforts-workspace#58 D2) -- no
 # panic, no silent fallback to a temp or current directory.
 thiserror = { workspace = true }
@@ -38,11 +38,8 @@ urlencoding = { workspace = true }
 # must stand on its own even outside this superproject) -- same explicit-path
 # shape `contreforts-kg`'s own manifest already uses for this dependency.
 contreforts-declaration = { path = "../contreforts-core/declaration" }
-# Reentrant lock that keeps writers apart: oxnative does not detect conflicting transactions.
+# Reentrant lock that keeps writers apart, from their first read to their commit.
 parking_lot = "0.12"
-# Keeps the connectors' secrets encrypted (`src/secrets.rs`). The revision the Oxigraph fork uses, so
-# that the program has one copy of it.
-oxnative = { git = "https://github.com/ds-labs-org/oxnative", rev = "3e33e719da0b0cbdd352c78035ff93f93d74d404", features = ["vault"] }
 zeroize = "1.8"
 # Says what `ConfigStore::open` imports or moves.
 tracing = { workspace = true }

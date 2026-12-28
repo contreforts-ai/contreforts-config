@@ -161,7 +161,7 @@ pub enum ConfigGraphError {
 
     /// `ConfigGraph::set_kg_instance` refused to register a KG instance because its **datadir**
     /// is already assigned to a different instance (a different label). Two instances sharing a
-    /// datadir would interleave their writes into one physical Oxigraph store, silently
+    /// datadir would interleave their writes into one physical store, silently
     /// corrupting both -- contreforts-workspace#58 D8, part 1.
     #[error(
         "KG instance datadir '{datadir}' is already assigned to instance '{existing_label}' -- \
@@ -525,8 +525,8 @@ impl ConfigGraphError {
     }
 }
 
-impl From<oxigraph::store::StorageError> for ConfigGraphError {
-    fn from(e: oxigraph::store::StorageError) -> Self {
+impl From<contreforts_oxdb::StorageError> for ConfigGraphError {
+    fn from(e: contreforts_oxdb::StorageError) -> Self {
         ConfigGraphError::Store(ConfigStoreError::from(e))
     }
 }

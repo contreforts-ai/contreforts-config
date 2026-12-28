@@ -12,7 +12,7 @@
 //! a compile error naming the missing method/type is evidence enough.
 
 use contreforts_config::ConfigStore;
-use oxigraph::model::{GraphName, Literal, NamedNode, Quad, Term};
+use contreforts_oxdb::model::{GraphName, Literal, NamedNode, Quad, Term};
 
 const GRAPH: &str = "https://contreforts.test/graph/config";
 
@@ -186,11 +186,11 @@ fn remove_quad_on_an_absent_quad_does_not_error() {
 // ── `inner` ──────────────────────────────────────────────────────────────────
 
 #[test]
-// `inner()` must give real, usable read/write access to the underlying `oxigraph::store::Store`
+// `inner()` must give real, usable read/write access to the underlying `contreforts_oxdb::Store`
 // -- `add_company`'s idempotent-overwrite path (config_graph.rs:1049-1061) reads
 // `quads_for_pattern` and removes stale triples directly through it, with no `ConfigGraph`
 // wrapper in between.
-fn inner_gives_direct_usable_access_to_the_oxigraph_store() {
+fn inner_gives_direct_usable_access_to_the_store() {
     let (_dir, store) = store();
     let subject = NamedNode::new("https://contreforts.test/company/acme").unwrap();
     let predicate = NamedNode::new("https://contreforts.test/predicate/name").unwrap();
